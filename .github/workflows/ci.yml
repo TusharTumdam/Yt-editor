@@ -14,11 +14,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 21 for Firebase Emulator
+      - name: Setup Java 25 for Firebase Emulator
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '25'
+
+      - name: Verify Java 25+ runtime
+        run: |
+          java -version
+          javac -version
+          JAVA_MAJOR=$(javac -version 2>&1 | sed -nE 's/.* ([0-9]+).*/\1/p' | head -n1)
+          echo "Detected Java major version: ${JAVA_MAJOR:-unknown}"
+          if [ -z "$JAVA_MAJOR" ] || [ "$JAVA_MAJOR" -lt 25 ]; then
+            echo "Java 25 or higher is required by firebase-tools."
+            exit 1
+          fi
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
