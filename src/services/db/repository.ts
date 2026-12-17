@@ -115,6 +115,83 @@ export async function saveRecord<K extends CollectionName>(
   });
 
   if (mode === 'firestore' && db) {
+    if (col === 'video_analyses') {
+      const analysis = record as unknown as VideoAnalysis;
+      const {
+        sceneAnalysis,
+        dialogueAnalysis,
+        audioAnalysis,
+        visualQuality,
+        editingQuality,
+        storytellingQuality,
+        hookStrength,
+        pacingAnalysis,
+        subtitleAnalysis,
+        improvementSuggestions,
+        evidence,
+        ...parentData
+      } = analysis;
+
+      const path = `video_analyses/${normalized.id}`;
+      const ref = doc(db, 'video_analyses', normalized.id);
+      let existingSnap;
+      try {
+        existingSnap = await getDoc(ref);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, path);
+      }
+
+      const parentPayload = {
+        ...parentData,
+        ownerId,
+        createdAt: existingSnap.exists() ? existingSnap.data()['createdAt'] : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      try {
+        await setDoc(ref, parentPayload);
+      } catch (err) {
+        handleFirestoreError(err, existingSnap.exists() ? OperationType.UPDATE : OperationType.CREATE, path);
+      }
+
+      const sectionMap = {
+        sceneAnalysis,
+        dialogueAnalysis,
+        audioAnalysis,
+        visualQuality,
+        editingQuality,
+        storytellingQuality,
+        hookStrength,
+        pacingAnalysis,
+        subtitleAnalysis,
+      };
+      for (const [secKey, secVal] of Object.entries(sectionMap)) {
+        if (secVal) {
+          const secRef = doc(db, 'video_analyses', normalized.id, 'sections', secKey);
+          await setDoc(secRef, stripUndefinedDeep(secVal));
+        }
+      }
+
+      if (Array.isArray(improvementSuggestions)) {
+        for (let i = 0; i < improvementSuggestions.length; i++) {
+          const sug = improvementSuggestions[i];
+          const sugId = sug.id || `sug_${i}`;
+          const sugRef = doc(db, 'video_analyses', normalized.id, 'suggestions', sugId);
+          await setDoc(sugRef, stripUndefinedDeep({ ...sug, id: sugId }));
+        }
+      }
+
+      if (Array.isArray(evidence)) {
+        for (let i = 0; i < evidence.length; i++) {
+          const ev = evidence[i];
+          const evId = `ev_${i}`;
+          const evRef = doc(db, 'video_analyses', normalized.id, 'evidence', evId);
+          await setDoc(evRef, stripUndefinedDeep(ev));
+        }
+      }
+
+      return normalized;
+    }
+
     const path = `${col}/${normalized.id}`;
     const ref = doc(db, col, normalized.id);
     let existingSnap;
@@ -162,6 +239,37 @@ export async function getRecord<K extends CollectionName>(
   const ownerId = getActiveOwnerId();
 
   if (mode === 'firestore' && db) {
+    if (col === 'video_analyses') {
+      const path = `video_analyses/${id}`;
+      try {
+        const snap = await getDoc(doc(db, col, id));
+        if (!snap.exists()) return null;
+        const parent = normalizeFirestoreTimestamps<VideoAnalysis>(snap.data());
+
+        const sectionsSnap = await getDocs(collection(db, 'video_analyses', id, 'sections'));
+        const sectionsObj: Record<string, unknown> = {};
+        sectionsSnap.docs.forEach((d) => {
+          sectionsObj[d.id] = normalizeFirestoreTimestamps(d.data());
+        });
+
+        const suggestionsSnap = await getDocs(collection(db, 'video_analyses', id, 'suggestions'));
+        const suggestionsArr = suggestionsSnap.docs.map((d) => normalizeFirestoreTimestamps(d.data()));
+
+        const evidenceSnap = await getDocs(collection(db, 'video_analyses', id, 'evidence'));
+        const evidenceArr = evidenceSnap.docs.map((d) => normalizeFirestoreTimestamps(d.data()));
+
+        const fullAnalysis: VideoAnalysis = {
+          ...(parent as unknown as VideoAnalysis),
+          ...(sectionsObj as any),
+          improvementSuggestions: suggestionsArr as any,
+          evidence: evidenceArr as any,
+        };
+        return fullAnalysis as CollectionTypeMap[K];
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, path);
+      }
+    }
+
     const path = `${col}/${id}`;
     try {
       const snap = await getDoc(doc(db, col, id));
@@ -186,6 +294,44 @@ export async function listRecords<K extends CollectionName>(
     if (col === 'users') {
       const self = await getRecord('users', ownerId);
       return self ? ([self] as CollectionTypeMap[K][]) : [];
+    }
+    if (col === 'video_analyses') {
+      try {
+        const q = query(
+          collection(db, col),
+          where('ownerId', '==', ownerId),
+          limit(Math.min(100, maxItems))
+        );
+        const snap = await getDocs(q);
+        const analyses: VideoAnalysis[] = [];
+        for (const d of snap.docs) {
+          const analysisId = d.id;
+          const parent = normalizeFirestoreTimestamps<VideoAnalysis>(d.data());
+
+          const sectionsSnap = await getDocs(collection(db, 'video_analyses', analysisId, 'sections'));
+          const sectionsObj: Record<string, unknown> = {};
+          sectionsSnap.docs.forEach((secDoc) => {
+            sectionsObj[secDoc.id] = normalizeFirestoreTimestamps(secDoc.data());
+          });
+
+          const suggestionsSnap = await getDocs(collection(db, 'video_analyses', analysisId, 'suggestions'));
+          const suggestionsArr = suggestionsSnap.docs.map((sugDoc) => normalizeFirestoreTimestamps(sugDoc.data()));
+
+          const evidenceSnap = await getDocs(collection(db, 'video_analyses', analysisId, 'evidence'));
+          const evidenceArr = evidenceSnap.docs.map((evDoc) => normalizeFirestoreTimestamps(evDoc.data()));
+
+          analyses.push({
+            ...(parent as unknown as VideoAnalysis),
+            ...(sectionsObj as any),
+            improvementSuggestions: suggestionsArr as any,
+            evidence: evidenceArr as any,
+          });
+        }
+        analyses.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+        return analyses as CollectionTypeMap[K][];
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, col);
+      }
     }
     try {
       const q = query(
@@ -214,6 +360,22 @@ export async function deleteRecord<K extends CollectionName>(col: K, id: string)
   const ownerId = getActiveOwnerId();
 
   if (mode === 'firestore' && db) {
+    if (col === 'video_analyses') {
+      const path = `video_analyses/${id}`;
+      try {
+        for (const sub of ['sections', 'suggestions', 'evidence']) {
+          const subSnap = await getDocs(collection(db, 'video_analyses', id, sub));
+          for (const subDoc of subSnap.docs) {
+            await deleteDoc(subDoc.ref);
+          }
+        }
+        await deleteDoc(doc(db, col, id));
+        return;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, path);
+      }
+    }
+
     const path = `${col}/${id}`;
     try {
       await deleteDoc(doc(db, col, id));

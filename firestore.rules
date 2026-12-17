@@ -345,13 +345,11 @@ service cloud.firestore {
       return k.hasAll(['id', 'ownerId', 'videoId', 'version', 'status', 'modelUsed', 'processingMode', 'summary', 'createdAt', 'updatedAt'])
         && k.hasOnly([
           'id', 'ownerId', 'videoId', 'version', 'status', 'modelUsed', 'processingMode',
-          'overallScore', 'confidence', 'summary', 'videoMetadata', 'sceneAnalysis',
-          'dialogueAnalysis', 'audioAnalysis', 'visualQuality', 'editingQuality',
-          'storytellingQuality', 'hookStrength', 'pacingAnalysis', 'subtitleAnalysis',
-          'improvementSuggestions', 'evidence', 'limitations', 'createdAt', 'updatedAt'
+          'overallScore', 'confidence', 'summary', 'videoMetadata', 'limitations', 'createdAt', 'updatedAt'
         ])
         && isValidVideoAnalysisScalars(data, k, uid)
-        && isValidVideoAnalysisNested(data, k);
+        && (!('videoMetadata' in k) || isValidVideoMetadataMap(data.videoMetadata))
+        && (!('limitations' in k) || isValidBoundedStringList(data.limitations, 10));
     }
 
     // 5. ChannelAudit Validation
@@ -526,7 +524,7 @@ service cloud.firestore {
     function canUpdateVideoAnalysis(d, ex, uid, now) {
       return ex.status != 'ANALYZED'
         && hasImmutableOwnershipAndTimestamps(d, ex, now)
-        && d.diff(ex).affectedKeys().hasOnly(['status', 'modelUsed', 'processingMode', 'overallScore', 'confidence', 'summary', 'videoMetadata', 'sceneAnalysis', 'dialogueAnalysis', 'audioAnalysis', 'visualQuality', 'editingQuality', 'storytellingQuality', 'hookStrength', 'pacingAnalysis', 'subtitleAnalysis', 'improvementSuggestions', 'evidence', 'limitations', 'updatedAt'])
+        && d.diff(ex).affectedKeys().hasOnly(['status', 'modelUsed', 'processingMode', 'overallScore', 'confidence', 'summary', 'videoMetadata', 'limitations', 'updatedAt'])
         && isValidVideoAnalysis(d, uid);
     }
 
@@ -645,6 +643,30 @@ service cloud.firestore {
       allow create: if isValidId(analysisId) && isVerifiedUser() && canCreateVideoAnalysis(analysisId, request.resource.data, request.auth.uid, request.time);
       allow update: if isValidId(analysisId) && isOwner(resource.data.ownerId) && canUpdateVideoAnalysis(request.resource.data, resource.data, request.auth.uid, request.time);
       allow delete: if isValidId(analysisId) && isOwner(resource.data.ownerId);
+
+      match /sections/{sectionId} {
+        allow get, list: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid);
+        allow create, update: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid)
+          && sectionId in ['sceneAnalysis', 'dialogueAnalysis', 'audioAnalysis', 'visualQuality', 'editingQuality', 'storytellingQuality', 'hookStrength', 'pacingAnalysis', 'subtitleAnalysis']
+          && isValidAnalysisSection(request.resource.data, ['score', 'summary', 'findings', 'epistemicType'], ['score', 'summary', 'findings', 'timestamped_observations', 'actionable_feedback', 'toReach100', 'epistemicType'], ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE']);
+        allow delete: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid);
+      }
+
+      match /suggestions/{suggestionId} {
+        allow get, list: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid);
+        allow create, update: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid)
+          && isValidId(suggestionId)
+          && isValidSuggestionMap(request.resource.data, ['id', 'title', 'category', 'severity', 'timestamp', 'evidence', 'actionableFix', 'epistemicType'], ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'], ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE']);
+        allow delete: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid);
+      }
+
+      match /evidence/{evidenceId} {
+        allow get, list: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid);
+        allow create, update: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid)
+          && isValidId(evidenceId)
+          && isValidEvidenceMap(request.resource.data, ['timestamp', 'observation', 'category'], ['timestamp', 'observation', 'category', 'severity'], ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'], ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE']);
+        allow delete: if isVerifiedUser() && ownsAnalysis(analysisId, request.auth.uid);
+      }
     }
 
     match /channel_audits/{auditId} {

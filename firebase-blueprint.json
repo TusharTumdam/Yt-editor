@@ -68,7 +68,7 @@
     },
     "VideoAnalysis": {
       "title": "VideoAnalysis",
-      "description": "Structured AI analysis output for a video",
+      "description": "Structured AI analysis parent record for a video",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -82,22 +82,54 @@
         "confidence": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "UNAVAILABLE"] },
         "summary": { "type": "string", "maxLength": 2000 },
         "videoMetadata": { "type": "object" },
-        "sceneAnalysis": { "type": "object" },
-        "dialogueAnalysis": { "type": "object" },
-        "audioAnalysis": { "type": "object" },
-        "visualQuality": { "type": "object" },
-        "editingQuality": { "type": "object" },
-        "storytellingQuality": { "type": "object" },
-        "hookStrength": { "type": "object" },
-        "pacingAnalysis": { "type": "object" },
-        "subtitleAnalysis": { "type": "object" },
-        "improvementSuggestions": { "type": "array", "maxLength": 10 },
-        "evidence": { "type": "array", "maxLength": 10 },
         "limitations": { "type": "array", "maxLength": 10 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerId", "videoId", "version", "status", "modelUsed", "processingMode", "summary", "createdAt", "updatedAt"]
+    },
+    "AnalysisSection": {
+      "title": "AnalysisSection",
+      "description": "Subcollection section analysis record",
+      "type": "object",
+      "properties": {
+        "score": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "findings": { "type": "array", "maxLength": 20 },
+        "timestamped_observations": { "type": "array", "maxLength": 20 },
+        "actionable_feedback": { "type": "array", "maxLength": 20 },
+        "toReach100": { "type": "array", "maxLength": 10 },
+        "epistemicType": { "type": "string", "enum": ["DIRECTLY_MEASURED", "AI_QUALITATIVE_JUDGMENT", "ESTIMATE", "UNAVAILABLE"] }
+      },
+      "required": ["summary", "findings", "epistemicType"]
+    },
+    "ImprovementSuggestion": {
+      "title": "ImprovementSuggestion",
+      "description": "Subcollection improvement suggestion record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 64 },
+        "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"] },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "evidence": { "type": "string", "maxLength": 1000 },
+        "actionableFix": { "type": "string", "maxLength": 1000 },
+        "epistemicType": { "type": "string", "enum": ["DIRECTLY_MEASURED", "AI_QUALITATIVE_JUDGMENT", "ESTIMATE", "UNAVAILABLE"] }
+      },
+      "required": ["id", "title", "category", "severity", "timestamp", "evidence", "actionableFix", "epistemicType"]
+    },
+    "Evidence": {
+      "title": "Evidence",
+      "description": "Subcollection evidence record",
+      "type": "object",
+      "properties": {
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "observation": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "enum": ["DIRECTLY_MEASURED", "AI_QUALITATIVE_JUDGMENT", "ESTIMATE", "UNAVAILABLE"] },
+        "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"] }
+      },
+      "required": ["timestamp", "observation", "category"]
     },
     "ChannelAudit": {
       "title": "ChannelAudit",
@@ -239,6 +271,18 @@
     "/video_analyses/{analysisId}": {
       "schema": { "$ref": "#/entities/VideoAnalysis" },
       "description": "Versioned AI analysis records for videos"
+    },
+    "/video_analyses/{analysisId}/sections/{sectionId}": {
+      "schema": { "$ref": "#/entities/AnalysisSection" },
+      "description": "Subcollection analysis section records"
+    },
+    "/video_analyses/{analysisId}/suggestions/{suggestionId}": {
+      "schema": { "$ref": "#/entities/ImprovementSuggestion" },
+      "description": "Subcollection improvement suggestion records"
+    },
+    "/video_analyses/{analysisId}/evidence/{evidenceId}": {
+      "schema": { "$ref": "#/entities/Evidence" },
+      "description": "Subcollection evidence records"
     },
     "/channel_audits/{auditId}": {
       "schema": { "$ref": "#/entities/ChannelAudit" },

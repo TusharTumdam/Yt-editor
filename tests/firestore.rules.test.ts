@@ -84,22 +84,48 @@ function makeVideoAnalysisDoc(
       language: 'en',
       processing_mode: 'FULL_VIDEO_GEMINI',
     },
-    sceneAnalysis: makeSection(85),
-    dialogueAnalysis: makeSection(82),
-    audioAnalysis: makeSection(80),
-    visualQuality: makeSection(88),
-    editingQuality: makeSection(83),
-    storytellingQuality: makeSection(84),
-    hookStrength: makeSection(81),
-    pacingAnalysis: makeSection(85),
-    subtitleAnalysis: makeSection(86),
-    improvementSuggestions: [makeSuggestion(0)],
-    evidence: [makeEvidence(0)],
     limitations: [],
     createdAt: ts(),
     updatedAt: ts(),
     ...overrides,
   };
+}
+
+async function writeSubcollectionAnalysis(
+  db: any,
+  ownerId: string,
+  id: string,
+  videoId = 'vid_1',
+  overrides: Record<string, unknown> = {},
+  sectionFindings?: string[] | unknown[],
+  suggestions?: any[],
+  evidence?: any[]
+) {
+  const docData = makeVideoAnalysisDoc(ownerId, id, videoId, overrides);
+  const ref = db.collection('video_analyses').doc(id);
+  await ref.set({ ...docData, createdAt: docData.createdAt || ts(), updatedAt: docData.updatedAt || ts() });
+
+  const findings = sectionFindings || ['00:01 - Opening subject framing check'];
+  await ref.collection('sections').doc('sceneAnalysis').set({
+    score: 85,
+    summary: 'Grounded observation from multimodal playback.',
+    findings,
+    toReach100: ['00:02 - Tighten transition cut'],
+    epistemicType: 'AI_QUALITATIVE_JUDGMENT',
+  });
+
+  const sugList = suggestions || [makeSuggestion(0)];
+  for (let i = 0; i < sugList.length; i++) {
+    const s = sugList[i];
+    const sId = s.id || `sug_${i}`;
+    await ref.collection('suggestions').doc(sId).set({ ...s, id: sId });
+  }
+
+  const evList = evidence || [makeEvidence(0)];
+  for (let i = 0; i < evList.length; i++) {
+    const e = evList[i];
+    await ref.collection('evidence').doc(`ev_${i}`).set(e);
+  }
 }
 
 function makeReportDoc(
@@ -200,8 +226,7 @@ describe('Live Firestore Emulator Security Rules (@firebase/rules-unit-testing)'
         updatedAt: fixedTs,
       });
 
-      await db.collection('video_analyses').doc('ana_a').set({
-        ...makeVideoAnalysisDoc('user_a', 'ana_a', 'vid_a'),
+      await writeSubcollectionAnalysis(db, 'user_a', 'ana_a', 'vid_a', {
         createdAt: fixedTs,
         updatedAt: fixedTs,
       });
@@ -406,10 +431,7 @@ describe('Live Firestore Emulator Security Rules (@firebase/rules-unit-testing)'
     );
 
     await assertSucceeds(
-      dbA
-        .collection('video_analyses')
-        .doc('ana_a')
-        .set(makeVideoAnalysisDoc('user_a', 'ana_a', 'vid_a'))
+      writeSubcollectionAnalysis(dbA, 'user_a', 'ana_a', 'vid_a')
     );
     // ANALYZED analysis cannot be mutated after completion
     await assertFails(
@@ -512,21 +534,13 @@ describe('Live Firestore Emulator Security Rules (@firebase/rules-unit-testing)'
     // 2. Bounded string list up to maxLen = 20 (sceneAnalysis.findings: final index = 19)
     const valid20Findings = Array.from({ length: 20 }, (_, idx) => `Finding ${idx}`);
     await assertSucceeds(
-      dbA.collection('video_analyses').doc('ana_20_ok').set(
-        makeVideoAnalysisDoc('user_a', 'ana_20_ok', 'vid_a', {
-          sceneAnalysis: makeSection(85, { findings: valid20Findings }),
-        })
-      )
+      writeSubcollectionAnalysis(dbA, 'user_a', 'ana_20_ok', 'vid_a', {}, valid20Findings)
     );
     for (const badIdx of [3, 4, 19]) {
       const badFindings = [...valid20Findings] as unknown[];
       badFindings[badIdx] = { unexpected: 'object' };
       await assertFails(
-        dbA.collection('video_analyses').doc(`ana_20_bad_${badIdx}`).set(
-          makeVideoAnalysisDoc('user_a', `ana_20_bad_${badIdx}`, 'vid_a', {
-            sceneAnalysis: makeSection(85, { findings: badFindings }),
-          })
-        )
+        writeSubcollectionAnalysis(dbA, 'user_a', `ana_20_bad_${badIdx}`, 'vid_a', {}, badFindings)
       );
     }
 
@@ -534,12 +548,7 @@ describe('Live Firestore Emulator Security Rules (@firebase/rules-unit-testing)'
     const valid10Suggestions = Array.from({ length: 10 }, (_, idx) => makeSuggestion(idx));
     const valid10Evidence = Array.from({ length: 10 }, (_, idx) => makeEvidence(idx));
     await assertSucceeds(
-      dbA.collection('video_analyses').doc('ana_maps_ok').set(
-        makeVideoAnalysisDoc('user_a', 'ana_maps_ok', 'vid_a', {
-          improvementSuggestions: valid10Suggestions,
-          evidence: valid10Evidence,
-        })
-      )
+      writeSubcollectionAnalysis(dbA, 'user_a', 'ana_maps_ok', 'vid_a', {}, undefined, valid10Suggestions, valid10Evidence)
     );
 
     for (const badIdx of [3, 4, 9]) {
@@ -547,33 +556,21 @@ describe('Live Firestore Emulator Security Rules (@firebase/rules-unit-testing)'
       const extraKeySugs = valid10Suggestions.map((s) => ({ ...s })) as Array<Record<string, unknown>>;
       extraKeySugs[badIdx] = makeSuggestion(badIdx, { unexpectedKey: 'evil' });
       await assertFails(
-        dbA.collection('video_analyses').doc(`ana_sug_extra_${badIdx}`).set(
-          makeVideoAnalysisDoc('user_a', `ana_sug_extra_${badIdx}`, 'vid_a', {
-            improvementSuggestions: extraKeySugs,
-          })
-        )
+        writeSubcollectionAnalysis(dbA, 'user_a', `ana_sug_extra_${badIdx}`, 'vid_a', {}, undefined, extraKeySugs, valid10Evidence)
       );
 
       // Invalid enum on suggestion map at badIdx
       const badEnumSugs = valid10Suggestions.map((s) => ({ ...s })) as Array<Record<string, unknown>>;
       badEnumSugs[badIdx] = makeSuggestion(badIdx, { severity: 'BOGUS_LEVEL' });
       await assertFails(
-        dbA.collection('video_analyses').doc(`ana_sug_enum_${badIdx}`).set(
-          makeVideoAnalysisDoc('user_a', `ana_sug_enum_${badIdx}`, 'vid_a', {
-            improvementSuggestions: badEnumSugs,
-          })
-        )
+        writeSubcollectionAnalysis(dbA, 'user_a', `ana_sug_enum_${badIdx}`, 'vid_a', {}, undefined, badEnumSugs, valid10Evidence)
       );
 
-      // Oversized string + unexpected key on evidence map at badIdx
+      // Oversized string on evidence map at badIdx
       const badEvs = valid10Evidence.map((e) => ({ ...e })) as Array<Record<string, unknown>>;
       badEvs[badIdx] = makeEvidence(badIdx, { observation: 'q'.repeat(1001) });
       await assertFails(
-        dbA.collection('video_analyses').doc(`ana_ev_oversize_${badIdx}`).set(
-          makeVideoAnalysisDoc('user_a', `ana_ev_oversize_${badIdx}`, 'vid_a', {
-            evidence: badEvs,
-          })
-        )
+        writeSubcollectionAnalysis(dbA, 'user_a', `ana_ev_oversize_${badIdx}`, 'vid_a', {}, undefined, valid10Suggestions, badEvs)
       );
     }
 
