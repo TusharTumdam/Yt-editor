@@ -75,10 +75,9 @@ export function ConnectYouTubePage({
         }
 
         try {
-          const exResp = await fetch('/api/youtube/exchange', {
+          const exResp = await youtubeFetch('/api/youtube/exchange', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
             body: JSON.stringify({
               code,
               state,

@@ -1,16 +1,24 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import {
   MAX_UPLOAD_BYTES,
+  MAX_VIDEO_DURATION_SECONDS,
   computeEvidenceBasedOverallScore,
   extractYouTubeVideoId,
+  isValidFirestoreId,
   sanitizeId,
   validateVideoFileInput,
 } from '../src/lib/validators.ts';
 import type { Report } from '../src/types/domain.ts';
+import {
+  createFirebaseAuthVerifier,
+  createOptionalAuthMiddleware,
+  createRequireAuthMiddleware,
+  type AuthVerifier,
+} from './auth.ts';
 import { getHealthStatus, getServerConfig } from './config.ts';
 import {
   SESSION_COOKIE_NAME,
@@ -19,27 +27,32 @@ import {
   consumeOAuthState,
   consumeOAuthStateWithBinding,
   createOAuthState,
-  deleteYouTubeSession,
   getRedirectUri,
-  getYouTubeSession,
   hasValidPendingState,
   isAllowedRequestOrigin,
   renderOAuthCallbackCodeExchangeHtml,
   renderOAuthCallbackHtml,
-  saveYouTubeSession,
   signSessionToken,
   verifySessionToken,
 } from './oauthHelpers.ts';
+import {
+  JobConflictError,
+  PersistenceBlockedError,
+  QuotaExceededError,
+  resolveRuntimePersistenceStore,
+  type PersistenceStore,
+  type YouTubeSessionEntry,
+} from './persistence.ts';
 import { createRateLimiter } from './rateLimit.ts';
 import {
   UPLOAD_TMP_DIR,
-  analysisJobs,
+  cleanupExpiredUploadsOnDisk,
   cleanupTempFile,
   ensureUploadDir,
   generateSeoWithGemini,
   runModularVideoAnalysis,
-  stagedUploads,
   validateAndInspectStagedFile,
+  type GeminiExecutorFn,
 } from './videoProcessor.ts';
 import {
   GOOGLE_AUTHORIZE_URL,
@@ -54,10 +67,8 @@ import {
   revokeGoogleToken,
 } from './youtubeService.ts';
 
-const globalReportStore = globalThis as typeof globalThis & {
-  __novaServerReports?: Report[];
-};
-const serverReports = (globalReportStore.__novaServerReports ??= []);
+const MAX_DAILY_ANALYSES = Number(process.env['MAX_DAILY_ANALYSES_PER_USER'] || 40);
+const MAX_DAILY_SEO = Number(process.env['MAX_DAILY_SEO_PER_USER'] || 60);
 
 const BASE_COOKIE_OPTIONS = {
   httpOnly: true,
@@ -73,35 +84,106 @@ const STATE_COOKIE_OPTIONS = {
   path: '/api/youtube',
 };
 
-function resolveSessionIdFromRequest(req: Request): string | undefined {
+export interface CreateAppOptions {
+  authVerifier?: AuthVerifier;
+  store?: PersistenceStore;
+  geminiExecutor?: GeminiExecutorFn;
+  seoExecutor?: (args: { modelName: string; timeoutMs: number }) => Promise<{ output_text?: string }>;
+}
+
+async function resolveOwnedYouTubeSession(
+  store: PersistenceStore,
+  req: Request,
+  ownerUid: string
+): Promise<{
+  sessionId?: string;
+  session?: YouTubeSessionEntry;
+  forbidden?: boolean;
+}> {
+  const candidates: string[] = [];
   const cookieSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-  if (cookieSid && getYouTubeSession(cookieSid)) {
-    return cookieSid;
+  if (cookieSid && /^[a-f0-9]{64}$/i.test(cookieSid)) {
+    candidates.push(cookieSid);
   }
   const headerToken = req.header(SESSION_HEADER_NAME);
   const verifiedSid = verifySessionToken(headerToken);
-  if (verifiedSid && getYouTubeSession(verifiedSid)) {
-    return verifiedSid;
+  if (verifiedSid && !candidates.includes(verifiedSid)) {
+    candidates.push(verifiedSid);
   }
-  return cookieSid;
+
+  for (const sid of candidates) {
+    const entry = await store.getYouTubeSession(sid);
+    if (entry) {
+      if (entry.ownerUid !== ownerUid) {
+        return { forbidden: true };
+      }
+      return { sessionId: sid, session: entry };
+    }
+  }
+  return {};
 }
 
-export function createApp() {
+function handlePersistenceOrDomainError(err: unknown, res: Response): boolean {
+  if (err instanceof PersistenceBlockedError) {
+    res.status(503).json({ status: 'BLOCKED', error: err.message });
+    return true;
+  }
+  if (err instanceof JobConflictError) {
+    res.status(409).json({ status: 'CONFLICT', error: err.message });
+    return true;
+  }
+  if (err instanceof QuotaExceededError) {
+    res.status(429).json({ status: 'RATE_LIMITED', error: err.message });
+    return true;
+  }
+  const maybeStatus = (err as { statusCode?: number })?.statusCode;
+  if (maybeStatus === 403 || maybeStatus === 404 || maybeStatus === 400) {
+    res.status(maybeStatus).json({
+      status: 'FAILED',
+      error: err instanceof Error ? err.message : 'Request rejected.',
+    });
+    return true;
+  }
+  return false;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
   app.use(cookieParser());
 
-  const apiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
-  app.use('/api', apiLimiter);
+  const authVerifier = options.authVerifier ?? createFirebaseAuthVerifier();
+  const requireAuth = createRequireAuthMiddleware(authVerifier);
+  const optionalAuth = createOptionalAuthMiddleware(authVerifier);
 
-  // 1. Health & configuration status (sanitized; never exposes secrets)
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json(getHealthStatus());
+  const getStore = async (): Promise<PersistenceStore> => {
+    if (options.store) return options.store;
+    return resolveRuntimePersistenceStore();
+  };
+
+  const apiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
+  const uploadLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 15,
+    errorMessage: 'Too many video uploads. Please wait before uploading again.',
+  });
+  const aiLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 12,
+    errorMessage: 'AI analysis rate limit exceeded. Please wait before running another job.',
   });
 
-  // 2. YouTube OAuth 2.0 Connect URL + state nonce cookie & popup binding token
-  app.get('/api/youtube/connect', (_req: Request, res: Response) => {
+  app.use('/api', apiLimiter);
+
+  // 1. Health & configuration status (explicitly public; sanitized; never exposes secrets)
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const store = await getStore();
+    res.json(getHealthStatus(store.getHealthInfo()));
+  });
+
+  // 2. YouTube OAuth 2.0 Connect URL (authenticated + bound to req.user.uid)
+  app.get('/api/youtube/connect', requireAuth, async (req: Request, res: Response) => {
     const cfg = getServerConfig();
     if (!cfg.youtubeClientId || !cfg.youtubeClientSecret) {
       res.status(503).json({
@@ -116,33 +198,42 @@ export function createApp() {
       return;
     }
 
-    const { state, nonce, bindingToken, codeChallenge } = createOAuthState();
-    res.cookie(STATE_COOKIE_NAME, nonce, {
-      ...STATE_COOKIE_OPTIONS,
-      maxAge: 10 * 60 * 1000,
-    });
+    try {
+      const store = await getStore();
+      const { state, nonce, bindingToken, codeChallenge } = await createOAuthState(
+        store,
+        req.user!.uid
+      );
+      res.cookie(STATE_COOKIE_NAME, nonce, {
+        ...STATE_COOKIE_OPTIONS,
+        maxAge: 10 * 60 * 1000,
+      });
 
-    const params = new URLSearchParams({
-      client_id: cfg.youtubeClientId,
-      redirect_uri: getRedirectUri('/api/youtube/callback'),
-      response_type: 'code',
-      scope: YOUTUBE_LEAST_PRIVILEGE_SCOPES.join(' '),
-      access_type: 'offline',
-      prompt: 'consent',
-      include_granted_scopes: 'true',
-      code_challenge: codeChallenge,
-      code_challenge_method: 'S256',
-      state,
-    });
+      const params = new URLSearchParams({
+        client_id: cfg.youtubeClientId,
+        redirect_uri: getRedirectUri('/api/youtube/callback'),
+        response_type: 'code',
+        scope: YOUTUBE_LEAST_PRIVILEGE_SCOPES.join(' '),
+        access_type: 'offline',
+        prompt: 'consent',
+        include_granted_scopes: 'true',
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+        state,
+      });
 
-    res.json({
-      status: 'READY',
-      url: `${GOOGLE_AUTHORIZE_URL}?${params.toString()}`,
-      state,
-      bindingToken,
-      scopes: YOUTUBE_LEAST_PRIVILEGE_SCOPES,
-      redirectUri: getRedirectUri('/api/youtube/callback'),
-    });
+      res.json({
+        status: 'READY',
+        url: `${GOOGLE_AUTHORIZE_URL}?${params.toString()}`,
+        state,
+        bindingToken,
+        scopes: YOUTUBE_LEAST_PRIVILEGE_SCOPES,
+        redirectUri: getRedirectUri('/api/youtube/callback'),
+      });
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({ error: 'Failed to initialize YouTube OAuth flow.' });
+    }
   });
 
   // 3. YouTube OAuth 2.0 Callback (register both with and without trailing slash)
@@ -154,35 +245,37 @@ export function createApp() {
 
     res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
 
-    // Embedded preview fallback: when third-party cookies are blocked in an iframe,
-    // delegate code exchange to the exact opener tab via bindingToken instead of failing.
-    if (!error && code && !cookieNonce && hasValidPendingState(state)) {
-      res.type('html').send(renderOAuthCallbackCodeExchangeHtml(code, state!));
-      return;
-    }
-
-    const stateCheck = consumeOAuthState(state, cookieNonce);
-    if (error || !code || !stateCheck.valid || !stateCheck.codeVerifier) {
-      const detailedError =
-        error ||
-        (stateCheck.reason === 'missing_cookie'
-          ? 'Browser blocked the OAuth state cookie inside the embedded preview. Open the app directly in a new tab and click Connect My YouTube Channel again.'
-          : 'Invalid or expired OAuth state. Please try connecting again.');
-      res
-        .status(400)
-        .type('html')
-        .send(renderOAuthCallbackHtml(false, detailedError));
-      return;
-    }
-
     try {
+      const store = await getStore();
+
+      // Embedded preview fallback: delegate code exchange to exact authenticated opener via bindingToken
+      if (!error && code && !cookieNonce && (await hasValidPendingState(store, state))) {
+        res.type('html').send(renderOAuthCallbackCodeExchangeHtml(code, state!));
+        return;
+      }
+
+      const stateCheck = await consumeOAuthState(store, state, cookieNonce);
+      if (error || !code || !stateCheck.valid || !stateCheck.codeVerifier || !stateCheck.ownerUid) {
+        const detailedError =
+          error ||
+          (stateCheck.reason === 'missing_cookie'
+            ? 'Browser blocked the OAuth state cookie inside the embedded preview. Open the app directly in a new tab and click Connect My YouTube Channel again.'
+            : 'Invalid or expired OAuth state. Please try connecting again.');
+        res
+          .status(400)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, detailedError));
+        return;
+      }
+
       const tokens = await exchangeYouTubeCodeForTokens({
         code,
         codeVerifier: stateCheck.codeVerifier,
       });
 
       const sessionId = crypto.randomBytes(32).toString('hex');
-      saveYouTubeSession(sessionId, {
+      await store.saveYouTubeSession(sessionId, {
+        ownerUid: stateCheck.ownerUid,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         expiresAt: tokens.expiresAt,
@@ -202,10 +295,10 @@ export function createApp() {
     }
   });
 
-  // 3b. Binding-verified server-side code exchange for cookie-blocked iframe previews
-  app.post('/api/youtube/exchange', async (req: Request, res: Response) => {
-    if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
+  // 3b. Binding-verified server-side code exchange (authenticated + strict CSRF Origin check)
+  app.post('/api/youtube/exchange', requireAuth, async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Forbidden or missing request origin.' });
       return;
     }
 
@@ -214,16 +307,23 @@ export function createApp() {
     const state = typeof body?.state === 'string' ? body.state : undefined;
     const bindingToken = typeof body?.bindingToken === 'string' ? body.bindingToken : undefined;
 
-    const stateCheck = consumeOAuthStateWithBinding(state, bindingToken);
-    if (!code || !stateCheck.valid || !stateCheck.codeVerifier) {
-      res.status(400).json({
-        error: 'Invalid or expired OAuth binding state. Please click Connect My YouTube Channel again.',
-        reason: stateCheck.reason || 'missing_code',
-      });
-      return;
-    }
-
     try {
+      const store = await getStore();
+      const stateCheck = await consumeOAuthStateWithBinding(
+        store,
+        state,
+        bindingToken,
+        req.user!.uid
+      );
+      if (!code || !stateCheck.valid || !stateCheck.codeVerifier || !stateCheck.ownerUid) {
+        const statusCode = stateCheck.reason === 'owner_mismatch' ? 403 : 400;
+        res.status(statusCode).json({
+          error: 'Invalid or expired OAuth binding state. Please click Connect My YouTube Channel again.',
+          reason: stateCheck.reason || 'missing_code',
+        });
+        return;
+      }
+
       const tokens = await exchangeYouTubeCodeForTokens({
         code,
         codeVerifier: stateCheck.codeVerifier,
@@ -231,7 +331,8 @@ export function createApp() {
 
       const sessionId = crypto.randomBytes(32).toString('hex');
       const connectedAt = new Date().toISOString();
-      saveYouTubeSession(sessionId, {
+      await store.saveYouTubeSession(sessionId, {
+        ownerUid: stateCheck.ownerUid,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         expiresAt: tokens.expiresAt,
@@ -252,18 +353,24 @@ export function createApp() {
         connectedAt,
       });
     } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
       const msg = err instanceof Error ? err.message : 'OAuth token exchange failed';
       console.error('[YouTube OAuth Exchange Error]', msg);
       res.status(500).json({ error: msg });
     }
   });
 
-  // 4. YouTube OAuth session status
-  app.get('/api/youtube/status', (req: Request, res: Response) => {
+  // 4. YouTube OAuth session status (never leaks session data to unauthenticated callers or other users)
+  app.get('/api/youtube/status', optionalAuth, async (req: Request, res: Response) => {
     const cfg = getServerConfig();
     const configured = Boolean(cfg.youtubeClientId && cfg.youtubeClientSecret);
-    const sid = resolveSessionIdFromRequest(req);
-    const session = getYouTubeSession(sid);
+    const store = await getStore();
+
+    let session: YouTubeSessionEntry | undefined;
+    if (req.user) {
+      const resolved = await resolveOwnedYouTubeSession(store, req, req.user.uid);
+      session = resolved.session;
+    }
 
     res.json({
       configured,
@@ -271,7 +378,7 @@ export function createApp() {
       status: !configured ? 'BLOCKED' : session ? 'CONNECTED' : 'DISCONNECTED',
       scopes: session ? session.scope.split(' ') : [],
       connectedAt: session?.connectedAt ?? null,
-      expiresAt: session?.expiresAt ?? null,
+      expiresAt: null,
       missingVars: [
         ...(!cfg.youtubeClientId ? ['YOUTUBE_CLIENT_ID'] : []),
         ...(!cfg.youtubeClientSecret ? ['YOUTUBE_CLIENT_SECRET'] : []),
@@ -279,27 +386,37 @@ export function createApp() {
     });
   });
 
-  // 5. YouTube OAuth disconnect & token revocation
-  app.post('/api/youtube/disconnect', async (req: Request, res: Response) => {
-    if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
+  // 5. YouTube OAuth disconnect & token revocation (authenticated + strict CSRF Origin + owner check)
+  app.post('/api/youtube/disconnect', requireAuth, async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Forbidden or missing request origin.' });
       return;
     }
 
-    const sid = resolveSessionIdFromRequest(req);
-    const session = getYouTubeSession(sid);
-    let revoked = false;
+    try {
+      const store = await getStore();
+      const resolved = await resolveOwnedYouTubeSession(store, req, req.user!.uid);
+      if (resolved.forbidden) {
+        res.status(403).json({ error: 'Forbidden: cannot disconnect another user session.' });
+        return;
+      }
 
-    if (session) {
-      revoked = await revokeGoogleToken(session.refreshToken || session.accessToken);
-      deleteYouTubeSession(sid);
+      let revoked = false;
+      if (resolved.session && resolved.sessionId) {
+        revoked = await revokeGoogleToken(
+          resolved.session.refreshToken || resolved.session.accessToken
+        );
+        await store.deleteYouTubeSession(resolved.sessionId);
+      }
+
+      res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+      res.json({ ok: true, revoked });
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({ error: 'Failed to disconnect YouTube session.' });
     }
-
-    res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
-    res.json({ ok: true, revoked });
   });
 
-  // Helper to resolve valid YouTube access token for protected YouTube API routes
   async function resolveYouTubeAccessToken(req: Request, res: Response): Promise<string | null> {
     const cfg = getServerConfig();
     if (!cfg.youtubeClientId || !cfg.youtubeClientSecret) {
@@ -311,9 +428,17 @@ export function createApp() {
       return null;
     }
 
-    const sid = resolveSessionIdFromRequest(req);
-    const session = getYouTubeSession(sid);
-    if (!session || !sid) {
+    const store = await getStore();
+    const resolved = await resolveOwnedYouTubeSession(store, req, req.user!.uid);
+    if (resolved.forbidden) {
+      res.status(403).json({
+        status: 'FORBIDDEN',
+        error: 'YouTube OAuth session belongs to a different user.',
+      });
+      return null;
+    }
+
+    if (!resolved.session || !resolved.sessionId) {
       res.status(401).json({
         status: 'DISCONNECTED',
         error: 'No active YouTube channel session. Connect your YouTube channel via OAuth first.',
@@ -322,7 +447,7 @@ export function createApp() {
     }
 
     try {
-      return await ensureFreshAccessToken(sid, session);
+      return await ensureFreshAccessToken(store, resolved.sessionId, resolved.session);
     } catch (err) {
       if (err instanceof YouTubeApiError) {
         res.status(err.statusCode).json({ status: 'UNAUTHORIZED', error: err.message, code: err.code });
@@ -334,7 +459,7 @@ export function createApp() {
   }
 
   // 6. Authenticated YouTube channel lookup
-  app.get('/api/youtube/channel', async (req: Request, res: Response) => {
+  app.get('/api/youtube/channel', requireAuth, async (req: Request, res: Response) => {
     const accessToken = await resolveYouTubeAccessToken(req, res);
     if (!accessToken) return;
 
@@ -351,13 +476,16 @@ export function createApp() {
   });
 
   // 7. Authenticated YouTube uploaded videos list
-  app.get('/api/youtube/videos', async (req: Request, res: Response) => {
+  app.get('/api/youtube/videos', requireAuth, async (req: Request, res: Response) => {
     const accessToken = await resolveYouTubeAccessToken(req, res);
     if (!accessToken) return;
 
     try {
       const channel = await fetchAuthenticatedChannel(accessToken);
-      const maxResults = Number(req.query['maxResults'] || 25);
+      const parsedMax = Number(req.query['maxResults'] ?? 25);
+      const maxResults = Number.isFinite(parsedMax)
+        ? Math.min(50, Math.max(1, Math.trunc(parsedMax)))
+        : 25;
       const videos = await fetchChannelVideos(accessToken, channel.uploadsPlaylistId, maxResults);
       res.json({ status: 'READY', channelId: channel.youtubeChannelId, videos });
     } catch (err) {
@@ -370,7 +498,7 @@ export function createApp() {
   });
 
   // 8. Authenticated YouTube Analytics API query
-  app.get('/api/youtube/analytics', async (req: Request, res: Response) => {
+  app.get('/api/youtube/analytics', requireAuth, async (req: Request, res: Response) => {
     const accessToken = await resolveYouTubeAccessToken(req, res);
     if (!accessToken) return;
 
@@ -399,8 +527,8 @@ export function createApp() {
     }
   });
 
-  // 8b. Single YouTube video metadata lookup (uses authenticated API if connected, else public oEmbed)
-  app.get('/api/youtube/video-info', async (req: Request, res: Response) => {
+  // 8b. Public YouTube video metadata lookup (uses caller's YouTube API session only when signed in, else public oEmbed)
+  app.get('/api/youtube/video-info', optionalAuth, async (req: Request, res: Response) => {
     const raw = typeof req.query['videoId'] === 'string' ? req.query['videoId'] : '';
     const youtubeVideoId = extractYouTubeVideoId(raw);
     if (!youtubeVideoId) {
@@ -409,17 +537,21 @@ export function createApp() {
     }
 
     let accessToken: string | undefined;
-    const sid = resolveSessionIdFromRequest(req);
-    const session = getYouTubeSession(sid);
-    if (session && sid) {
-      accessToken = await ensureFreshAccessToken(sid, session).catch(() => undefined);
+    if (req.user) {
+      const store = await getStore();
+      const resolved = await resolveOwnedYouTubeSession(store, req, req.user.uid);
+      if (resolved.session && resolved.sessionId) {
+        accessToken = await ensureFreshAccessToken(store, resolved.sessionId, resolved.session).catch(
+          () => undefined
+        );
+      }
     }
 
     const meta = await fetchSingleYouTubeVideoMetadata(youtubeVideoId, accessToken);
     res.json(meta);
   });
 
-  // 9. Video Upload Foundation (Disk-streamed Multer with MP4/MOV validation + SHA-256 + duration extraction)
+  // 9. Protected Video Upload Staging (auth runs BEFORE multer touches disk!)
   const storage = multer.diskStorage({
     destination: (_req, _file, cb) => {
       ensureUploadDir()
@@ -427,7 +559,7 @@ export function createApp() {
         .catch((e) => cb(e as Error, UPLOAD_TMP_DIR));
     },
     filename: (_req, file, cb) => {
-      const lower = file.originalname.toLowerCase();
+      const lower = (file.originalname || '').toLowerCase();
       const ext = lower.endsWith('.mov') ? '.mov' : lower.endsWith('.webm') ? '.webm' : '.mp4';
       cb(null, `${sanitizeId('vidup')}${ext}`);
     },
@@ -437,7 +569,12 @@ export function createApp() {
     storage,
     limits: { fileSize: MAX_UPLOAD_BYTES },
     fileFilter: (_req, file, cb) => {
-      const lower = file.originalname.toLowerCase();
+      const name = (file.originalname || '').trim();
+      const lower = name.toLowerCase();
+      if (name.includes('\0') || name.includes('..') || name.includes('/') || name.includes('\\')) {
+        cb(new Error('Invalid video file name.'));
+        return;
+      }
       if (!lower.endsWith('.mp4') && !lower.endsWith('.mov') && !lower.endsWith('.webm')) {
         cb(new Error('Only .mp4, .mov, and .webm video files are supported.'));
         return;
@@ -446,7 +583,7 @@ export function createApp() {
     },
   });
 
-  app.post('/api/video/upload', (req: Request, res: Response) => {
+  app.post('/api/video/upload', requireAuth, uploadLimiter, (req: Request, res: Response) => {
     upload.single('video')(req, res, async (multerErr: unknown) => {
       if (multerErr) {
         const msg = multerErr instanceof Error ? multerErr.message : 'File upload failed.';
@@ -472,21 +609,28 @@ export function createApp() {
       }
 
       try {
+        const store = await getStore();
         const uploadId = path.parse(req.file.filename).name;
-        const clientDuration = Number(req.body?.['durationSeconds'] || 0);
+        const rawDur = Number(req.body?.['durationSeconds'] || 0);
+        const clientDuration =
+          Number.isFinite(rawDur) && rawDur >= 0 && rawDur <= MAX_VIDEO_DURATION_SECONDS ? rawDur : 0;
+
         const staged = await validateAndInspectStagedFile({
+          store,
+          ownerUid: req.user!.uid,
           uploadId,
           filePath: req.file.path,
           fileName: req.file.originalname,
           mimeType: req.file.mimetype,
           sizeBytes: req.file.size,
-          clientDurationSeconds: Number.isFinite(clientDuration) ? clientDuration : 0,
+          clientDurationSeconds: clientDuration,
         });
 
+        // Never expose server filesystem paths to clients
         res.status(201).json({
           status: 'UPLOADED',
           uploadId: staged.uploadId,
-          fileName: staged.fileName,
+          fileName: staged.sanitizedFileName,
           mimeType: staged.mimeType,
           sizeBytes: staged.sizeBytes,
           sha256: staged.sha256,
@@ -496,6 +640,7 @@ export function createApp() {
         });
       } catch (err) {
         await cleanupTempFile(req.file.path);
+        if (handlePersistenceOrDomainError(err, res)) return;
         res.status(400).json({
           status: 'FAILED',
           error: err instanceof Error ? err.message : 'Video inspection failed.',
@@ -504,24 +649,48 @@ export function createApp() {
     });
   });
 
-  app.delete('/api/video/upload/:uploadId', async (req: Request, res: Response) => {
+  app.delete('/api/video/upload/:uploadId', requireAuth, async (req: Request, res: Response) => {
     const uploadId = String(req.params['uploadId'] || '');
-    const staged = stagedUploads.get(uploadId);
-    if (!staged) {
-      res.status(404).json({ error: 'Staged upload not found or already cleaned up.' });
+    if (!isValidFirestoreId(uploadId)) {
+      res.status(400).json({ error: 'Invalid uploadId.' });
       return;
     }
-    await cleanupTempFile(staged.filePath);
-    stagedUploads.delete(uploadId);
-    res.json({ ok: true, uploadId });
+
+    try {
+      const store = await getStore();
+      await cleanupExpiredUploadsOnDisk(store);
+      const staged = await store.getStagedUpload(uploadId);
+      if (!staged) {
+        res.status(404).json({ error: 'Staged upload not found or already cleaned up.' });
+        return;
+      }
+      if (staged.ownerUid !== req.user!.uid) {
+        res.status(403).json({ error: 'Forbidden: you do not own this uploaded file.' });
+        return;
+      }
+      await cleanupTempFile(staged.filePath);
+      await store.deleteStagedUpload(uploadId);
+      res.json({ ok: true, uploadId });
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({ error: 'Failed to remove staged upload.' });
+    }
   });
 
-  // 10. Modular AI Video Analysis Job Execution
-  app.post('/api/video/analyze', async (req: Request, res: Response) => {
+  // 10. Modular AI Video Analysis Job Execution (authenticated, owner-bound, quota & concurrency protected)
+  app.post('/api/video/analyze', requireAuth, aiLimiter, async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>;
-    const title = typeof body?.['title'] === 'string' ? body['title'].trim() : '';
-    const videoId = typeof body?.['videoId'] === 'string' ? body['videoId'].trim() : sanitizeId('vid');
+    const title = typeof body?.['title'] === 'string' ? body['title'].trim().slice(0, 200) : '';
+    const videoId =
+      typeof body?.['videoId'] === 'string' && isValidFirestoreId(body['videoId'].trim())
+        ? body['videoId'].trim()
+        : sanitizeId('vid');
     const uploadId = typeof body?.['uploadId'] === 'string' ? body['uploadId'].trim() : undefined;
+    if (uploadId && !isValidFirestoreId(uploadId)) {
+      res.status(400).json({ status: 'FAILED', error: 'Invalid uploadId format.' });
+      return;
+    }
+
     const rawYoutubeInput =
       typeof body?.['youtubeVideoId'] === 'string' && body['youtubeVideoId'].trim()
         ? body['youtubeVideoId'].trim()
@@ -539,8 +708,13 @@ export function createApp() {
       return;
     }
 
-    const description = typeof body?.['description'] === 'string' ? body['description'].trim() : '';
-    const durationSeconds = Number(body?.['durationSeconds'] || 0);
+    const description =
+      typeof body?.['description'] === 'string' ? body['description'].trim().slice(0, 5000) : '';
+    const rawDuration = Number(body?.['durationSeconds'] || 0);
+    const durationSeconds =
+      Number.isFinite(rawDuration) && rawDuration >= 0 && rawDuration <= MAX_VIDEO_DURATION_SECONDS
+        ? rawDuration
+        : 0;
     const format: 'shorts' | 'long' = body?.['format'] === 'shorts' ? 'shorts' : 'long';
     const language =
       body?.['language'] === 'hi' || body?.['language'] === 'hinglish' ? body['language'] : 'en';
@@ -550,7 +724,10 @@ export function createApp() {
       typeof body?.['transcriptSnippet'] === 'string' ? body['transcriptSnippet'].slice(0, 6000) : '';
     const userApprovedExternalProcessing = body?.['userApprovedExternalProcessing'] === true;
     const sampledFrames = Array.isArray(body?.['sampledFrames'])
-      ? (body['sampledFrames'] as Array<{ timestamp: string; mimeType: string; base64Data: string }>)
+      ? (body['sampledFrames'] as Array<{ timestamp: string; mimeType: string; base64Data: string }>).slice(
+          0,
+          8
+        )
       : undefined;
 
     if (!title && !youtubeVideoId && !uploadId) {
@@ -561,74 +738,129 @@ export function createApp() {
       return;
     }
 
-    let resolvedTitle = title;
-    let resolvedDescription = description;
-    let resolvedDuration = Number.isFinite(durationSeconds) ? durationSeconds : 0;
-    let resolvedFormat: 'shorts' | 'long' = format;
+    try {
+      const store = await getStore();
+      await cleanupExpiredUploadsOnDisk(store);
 
-    if (youtubeVideoId && !uploadId && (!resolvedTitle || resolvedDuration <= 0)) {
-      let accessToken: string | undefined;
-      const sid = resolveSessionIdFromRequest(req);
-      const session = getYouTubeSession(sid);
-      if (session && sid) {
-        accessToken = await ensureFreshAccessToken(sid, session).catch(() => undefined);
+      // Verify upload ownership BEFORE quota deduction or metadata lookups
+      if (uploadId) {
+        const stagedCheck = await store.getStagedUpload(uploadId);
+        if (!stagedCheck) {
+          res.status(404).json({ status: 'FAILED', error: 'Staged upload not found or expired.' });
+          return;
+        }
+        if (stagedCheck.ownerUid !== req.user!.uid) {
+          res.status(403).json({
+            status: 'FORBIDDEN',
+            error: 'Forbidden: you cannot analyze another user upload.',
+          });
+          return;
+        }
       }
-      const ytMeta = await fetchSingleYouTubeVideoMetadata(youtubeVideoId, accessToken);
-      if (!resolvedTitle && ytMeta.title) resolvedTitle = ytMeta.title;
-      if (!resolvedDescription && ytMeta.description) resolvedDescription = ytMeta.description;
-      if (resolvedDuration <= 0 && ytMeta.durationSeconds && ytMeta.durationSeconds > 0) {
-        resolvedDuration = ytMeta.durationSeconds;
-        resolvedFormat = ytMeta.format || (resolvedDuration <= 60 ? 'shorts' : 'long');
+
+      if (userApprovedExternalProcessing) {
+        await store.consumeDailyQuota(req.user!.uid, 'analysis', MAX_DAILY_ANALYSES);
       }
-    }
 
-    const effectiveTitle = resolvedTitle || (youtubeVideoId ? `YouTube Video (${youtubeVideoId})` : 'Uploaded Video');
-    const jobId = sanitizeId('job');
-    const job = await runModularVideoAnalysis({
-      jobId,
-      uploadId,
-      videoId,
-      ...(youtubeVideoId ? { youtubeVideoId } : {}),
-      title: effectiveTitle,
-      description: resolvedDescription,
-      durationSeconds: resolvedDuration,
-      format: resolvedFormat,
-      language,
-      targetRegion,
-      transcriptSnippet,
-      sampledFrames,
-      userApprovedExternalProcessing,
-    });
+      let resolvedTitle = title;
+      let resolvedDescription = description;
+      let resolvedDuration = durationSeconds;
+      let resolvedFormat: 'shorts' | 'long' = format;
 
-    const httpStatus = job.status === 'ANALYZED' ? 200 : job.status === 'BLOCKED' ? 403 : 500;
-    const overallScore = job.result ? computeEvidenceBasedOverallScore(job.result) : undefined;
-    res.status(httpStatus).json({
-      ...job,
-      resolvedMetadata: {
+      if (youtubeVideoId && !uploadId && (!resolvedTitle || resolvedDuration <= 0)) {
+        let accessToken: string | undefined;
+        const resolved = await resolveOwnedYouTubeSession(store, req, req.user!.uid);
+        if (resolved.session && resolved.sessionId) {
+          accessToken = await ensureFreshAccessToken(
+            store,
+            resolved.sessionId,
+            resolved.session
+          ).catch(() => undefined);
+        }
+        const ytMeta = await fetchSingleYouTubeVideoMetadata(youtubeVideoId, accessToken);
+        if (!resolvedTitle && ytMeta.title) resolvedTitle = ytMeta.title;
+        if (!resolvedDescription && ytMeta.description) resolvedDescription = ytMeta.description;
+        if (resolvedDuration <= 0 && ytMeta.durationSeconds && ytMeta.durationSeconds > 0) {
+          resolvedDuration = ytMeta.durationSeconds;
+          resolvedFormat = ytMeta.format || (resolvedDuration <= 60 ? 'shorts' : 'long');
+        }
+      }
+
+      const effectiveTitle =
+        resolvedTitle || (youtubeVideoId ? `YouTube Video (${youtubeVideoId})` : 'Uploaded Video');
+      const jobId = sanitizeId('job');
+
+      const job = await runModularVideoAnalysis({
+        store,
+        ownerUid: req.user!.uid,
+        jobId,
+        uploadId,
+        videoId,
+        ...(youtubeVideoId ? { youtubeVideoId } : {}),
         title: effectiveTitle,
         description: resolvedDescription,
         durationSeconds: resolvedDuration,
         format: resolvedFormat,
-      },
-      ...(typeof overallScore === 'number' ? { overallScore } : {}),
-    });
+        language,
+        targetRegion,
+        transcriptSnippet,
+        sampledFrames,
+        userApprovedExternalProcessing,
+        geminiExecutor: options.geminiExecutor,
+      });
+
+      const httpStatus = job.status === 'ANALYZED' ? 200 : job.status === 'BLOCKED' ? 403 : 500;
+      const overallScore = job.result ? computeEvidenceBasedOverallScore(job.result) : undefined;
+      res.status(httpStatus).json({
+        ...job,
+        resolvedMetadata: {
+          title: effectiveTitle,
+          description: resolvedDescription,
+          durationSeconds: resolvedDuration,
+          format: resolvedFormat,
+        },
+        ...(typeof overallScore === 'number' ? { overallScore } : {}),
+      });
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({
+        status: 'FAILED',
+        error: err instanceof Error ? err.message : 'Video analysis failed.',
+      });
+    }
   });
 
-  app.get('/api/video/jobs/:jobId', (req: Request, res: Response) => {
+  app.get('/api/video/jobs/:jobId', requireAuth, async (req: Request, res: Response) => {
     const jobId = String(req.params['jobId'] || '');
-    const job = analysisJobs.get(jobId);
-    if (!job) {
-      res.status(404).json({ error: 'Analysis job not found.' });
+    if (!isValidFirestoreId(jobId)) {
+      res.status(400).json({ error: 'Invalid jobId format.' });
       return;
     }
-    res.json(job);
+
+    try {
+      const store = await getStore();
+      const job = await store.getAnalysisJob(jobId);
+      if (!job) {
+        res.status(404).json({ error: 'Analysis job not found.' });
+        return;
+      }
+      if (job.ownerUid !== req.user!.uid) {
+        res.status(403).json({ error: 'Forbidden: you do not own this analysis job.' });
+        return;
+      }
+      res.json(job);
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({ error: 'Failed to retrieve analysis job.' });
+    }
   });
 
-  // 11. SEO Studio Endpoint (Gemini-backed, real errors when unconfigured)
-  app.post('/api/seo/analyze', async (req: Request, res: Response) => {
+  // 11. SEO Studio Endpoint (authenticated, strict validation, quota-protected)
+  app.post('/api/seo/analyze', requireAuth, aiLimiter, async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>;
-    const topic = typeof body?.['topic'] === 'string' ? body['topic'].trim() : '';
-    const existingTitle = typeof body?.['existingTitle'] === 'string' ? body['existingTitle'].trim() : '';
+    const topic = typeof body?.['topic'] === 'string' ? body['topic'].trim().slice(0, 300) : '';
+    const existingTitle =
+      typeof body?.['existingTitle'] === 'string' ? body['existingTitle'].trim().slice(0, 200) : '';
     const format = body?.['format'] === 'shorts' ? 'shorts' : 'long';
     const language =
       body?.['language'] === 'hi' || body?.['language'] === 'hinglish' ? body['language'] : 'en';
@@ -641,12 +873,16 @@ export function createApp() {
     }
 
     try {
+      const store = await getStore();
+      await store.consumeDailyQuota(req.user!.uid, 'seo', MAX_DAILY_SEO);
+
       const result = await generateSeoWithGemini({
         topic,
         format,
         language,
         targetRegion,
         existingTitle,
+        seoExecutor: options.seoExecutor,
       });
       if (result.blocked) {
         res.status(503).json({ status: 'BLOCKED', error: result.reason });
@@ -654,6 +890,7 @@ export function createApp() {
       }
       res.json({ status: 'READY', ...result.data });
     } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
       res.status(500).json({
         status: 'ERROR',
         error: err instanceof Error ? err.message : 'SEO generation failed.',
@@ -661,53 +898,103 @@ export function createApp() {
     }
   });
 
-  // 12. Reports & History API Endpoints
-  app.get('/api/reports', (_req: Request, res: Response) => {
-    res.json({ reports: serverReports });
+  // 12. Owner-Isolated Reports & History Endpoints
+  app.get('/api/reports', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const store = await getStore();
+      const reports = await store.listReportsByOwner(req.user!.uid, 50);
+      res.json({ reports });
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({ error: 'Failed to list reports.' });
+    }
   });
 
-  app.post('/api/reports/generate', (req: Request, res: Response) => {
+  app.post('/api/reports/generate', requireAuth, async (req: Request, res: Response) => {
     const body = req.body as Partial<Report>;
-    if (!body.videoId || !body.analysisId || !body.videoTitle) {
-      res.status(400).json({ error: 'videoId, analysisId, and videoTitle are required.' });
+    if (
+      typeof body?.videoId !== 'string' ||
+      !isValidFirestoreId(body.videoId) ||
+      typeof body?.analysisId !== 'string' ||
+      !isValidFirestoreId(body.analysisId) ||
+      typeof body?.videoTitle !== 'string' ||
+      !body.videoTitle.trim()
+    ) {
+      res.status(400).json({ error: 'Valid videoId, analysisId, and videoTitle are required.' });
       return;
     }
+
+    const toStringList = (val: unknown, max: number) =>
+      Array.isArray(val)
+        ? val
+            .filter((item): item is string => typeof item === 'string')
+            .map((s) => s.slice(0, 1000))
+            .slice(0, max)
+        : [];
+
     const now = new Date().toISOString();
+    // Always ignore any client-supplied body.ownerId; bind strictly to verified Firebase UID
     const report: Report = {
-      id: body.id || sanitizeId('rep'),
-      ownerId: body.ownerId || 'server',
+      id: typeof body.id === 'string' && isValidFirestoreId(body.id) ? body.id : sanitizeId('rep'),
+      ownerId: req.user!.uid,
       videoId: body.videoId,
       analysisId: body.analysisId,
-      videoTitle: body.videoTitle,
-      ...(typeof body.overallScore === 'number' ? { overallScore: body.overallScore } : {}),
-      strengths: Array.isArray(body.strengths) ? body.strengths.slice(0, 15) : [],
-      weaknesses: Array.isArray(body.weaknesses) ? body.weaknesses.slice(0, 15) : [],
-      timestampedIssues: Array.isArray(body.timestampedIssues) ? body.timestampedIssues.slice(0, 20) : [],
-      priorityImprovements: Array.isArray(body.priorityImprovements)
-        ? body.priorityImprovements.slice(0, 15)
-        : [],
-      ...(body.comparisonSummary ? { comparisonSummary: body.comparisonSummary } : {}),
-      dataLimitations: Array.isArray(body.dataLimitations) ? body.dataLimitations.slice(0, 10) : [],
-      recommendedNextSteps: Array.isArray(body.recommendedNextSteps)
-        ? body.recommendedNextSteps.slice(0, 15)
-        : [],
+      videoTitle: body.videoTitle.trim().slice(0, 200),
+      ...(typeof body.overallScore === 'number' &&
+      Number.isFinite(body.overallScore) &&
+      body.overallScore >= 0 &&
+      body.overallScore <= 100
+        ? { overallScore: body.overallScore }
+        : {}),
+      strengths: toStringList(body.strengths, 15),
+      weaknesses: toStringList(body.weaknesses, 15),
+      timestampedIssues: toStringList(body.timestampedIssues, 20),
+      priorityImprovements: toStringList(body.priorityImprovements, 15),
+      ...(typeof body.comparisonSummary === 'string'
+        ? { comparisonSummary: body.comparisonSummary.slice(0, 2000) }
+        : {}),
+      dataLimitations: toStringList(body.dataLimitations, 10),
+      recommendedNextSteps: toStringList(body.recommendedNextSteps, 15),
       createdAt: now,
       updatedAt: now,
     };
-    serverReports.unshift(report);
-    if (serverReports.length > 100) serverReports.pop();
-    res.status(201).json({ report });
+
+    try {
+      const store = await getStore();
+      await store.saveReport(report);
+      res.status(201).json({ report });
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({ error: 'Failed to save report.' });
+    }
   });
 
-  app.get('/api/history', (_req: Request, res: Response) => {
-    const jobs = Array.from(analysisJobs.values()).sort((a, b) =>
-      b.updatedAt.localeCompare(a.updatedAt)
-    );
-    res.json({
-      jobs,
-      stagedUploadsCount: stagedUploads.size,
-      reportsCount: serverReports.length,
-    });
+  app.get('/api/history', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const store = await getStore();
+      const [jobs, stagedUploadsCount, reports] = await Promise.all([
+        store.listAnalysisJobsByOwner(req.user!.uid, 50),
+        store.countStagedUploadsByOwner(req.user!.uid),
+        store.listReportsByOwner(req.user!.uid, 50),
+      ]);
+      res.json({
+        jobs,
+        stagedUploadsCount,
+        reportsCount: reports.length,
+      });
+    } catch (err) {
+      if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(500).json({ error: 'Failed to load user history.' });
+    }
+  });
+
+  // Safe error fallback so stack traces or internal file paths are never leaked to clients
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Internal server error.';
+    console.error('[Server Error]', message);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error.' });
+    }
   });
 
   return app;

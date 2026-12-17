@@ -5,12 +5,18 @@ interface RateBucket {
   resetAt: number;
 }
 
-export function createRateLimiter(options: { windowMs: number; maxRequests: number }) {
+export function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  keyGenerator?: (req: Request) => string;
+  errorMessage?: string;
+}) {
   const buckets = new Map<string, RateBucket>();
 
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
-    const key = req.ip || 'unknown';
+    const defaultKey = req.user?.uid ? `uid:${req.user.uid}` : `ip:${req.ip || 'unknown'}`;
+    const key = options.keyGenerator ? options.keyGenerator(req) : defaultKey;
     const existing = buckets.get(key);
 
     if (buckets.size > 5000) {
@@ -29,7 +35,7 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
       const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(retryAfterSeconds));
       res.status(429).json({
-        error: 'Rate limit exceeded. Please wait before retrying.',
+        error: options.errorMessage || 'Rate limit exceeded. Please wait before retrying.',
         retryAfterSeconds,
       });
       return;

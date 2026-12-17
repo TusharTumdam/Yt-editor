@@ -189,7 +189,7 @@ export function SeoStudioPage({ settings }: { settings: UserSettings }) {
     setLoading(true);
     setError(null);
     try {
-      const resp = await fetch('/api/seo/analyze', {
+      const resp = await youtubeFetch('/api/seo/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ topic, existingTitle, format, language, targetRegion }),

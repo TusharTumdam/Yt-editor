@@ -1,5 +1,6 @@
 import { getServerConfig } from './config.ts';
-import { getRedirectUri, saveYouTubeSession, type YouTubeSessionEntry } from './oauthHelpers.ts';
+import { getRedirectUri, type YouTubeSessionEntry } from './oauthHelpers.ts';
+import type { PersistenceStore } from './persistence.ts';
 
 export const YOUTUBE_LEAST_PRIVILEGE_SCOPES = [
   'https://www.googleapis.com/auth/youtube.readonly',
@@ -126,6 +127,7 @@ export async function exchangeYouTubeCodeForTokens(params: {
 }
 
 export async function ensureFreshAccessToken(
+  store: PersistenceStore,
   sessionId: string,
   session: YouTubeSessionEntry
 ): Promise<string> {
@@ -178,7 +180,7 @@ export async function ensureFreshAccessToken(
     accessToken: data.access_token,
     expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
   };
-  saveYouTubeSession(sessionId, updated);
+  await store.saveYouTubeSession(sessionId, updated);
   return updated.accessToken;
 }
 

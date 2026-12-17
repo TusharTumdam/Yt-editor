@@ -33,11 +33,43 @@ service cloud.firestore {
     }
 
     function isValidBoundedStringList(arr, maxLen) {
-      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 1000));
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 1000))
+        && (arr.size() < 2 || (arr[1] is string && arr[1].size() <= 1000))
+        && (arr.size() < 3 || (arr[2] is string && arr[2].size() <= 1000));
     }
 
     function isValidBoundedMapList(arr, maxLen) {
-      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is map && arr[0].keys().size() <= 12));
+    }
+
+    function isValidAnalysisSection(sec) {
+      return sec is map
+        && sec.keys().hasAll(['score', 'summary', 'findings', 'epistemicType'])
+        && sec.keys().hasOnly(['score', 'summary', 'findings', 'timestamped_observations', 'actionable_feedback', 'toReach100', 'epistemicType'])
+        && (sec.score == null || (sec.score is number && sec.score >= 0 && sec.score <= 100))
+        && sec.summary is string && sec.summary.size() >= 1 && sec.summary.size() <= 2000
+        && isValidBoundedStringList(sec.findings, 20)
+        && (!('timestamped_observations' in sec) || isValidBoundedStringList(sec.timestamped_observations, 20))
+        && (!('actionable_feedback' in sec) || isValidBoundedStringList(sec.actionable_feedback, 20))
+        && (!('toReach100' in sec) || isValidBoundedStringList(sec.toReach100, 10))
+        && sec.epistemicType in ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE'];
+    }
+
+    function isValidVideoMetadataMap(meta) {
+      return meta is map
+        && meta.keys().hasAll(['title', 'duration_seconds', 'format', 'language', 'processing_mode'])
+        && meta.keys().hasOnly(['title', 'duration_seconds', 'format', 'language', 'sha256', 'measured_resolution', 'processing_mode'])
+        && meta.title is string && meta.title.size() >= 1 && meta.title.size() <= 200
+        && meta.duration_seconds is number && meta.duration_seconds >= 0 && meta.duration_seconds <= 604800
+        && meta.format in ['shorts', 'long']
+        && meta.language in ['en', 'hi', 'hinglish']
+        && (!('sha256' in meta) || (meta.sha256 is string && meta.sha256.size() <= 64))
+        && (!('measured_resolution' in meta) || (meta.measured_resolution is string && meta.measured_resolution.size() <= 64))
+        && meta.processing_mode in ['FULL_VIDEO_GEMINI', 'SAMPLED_FRAMES_FALLBACK', 'METADATA_ONLY'];
     }
 
     function hasImmutableOwnershipAndTimestamps() {
@@ -127,16 +159,16 @@ service cloud.firestore {
         && (!('overallScore' in data) || (data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100))
         && (!('confidence' in data) || (data.confidence in ['LOW', 'MEDIUM', 'HIGH', 'UNAVAILABLE']))
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000
-        && (!('videoMetadata' in data) || data.videoMetadata is map)
-        && (!('sceneAnalysis' in data) || data.sceneAnalysis is map)
-        && (!('dialogueAnalysis' in data) || data.dialogueAnalysis is map)
-        && (!('audioAnalysis' in data) || data.audioAnalysis is map)
-        && (!('visualQuality' in data) || data.visualQuality is map)
-        && (!('editingQuality' in data) || data.editingQuality is map)
-        && (!('storytellingQuality' in data) || data.storytellingQuality is map)
-        && (!('hookStrength' in data) || data.hookStrength is map)
-        && (!('pacingAnalysis' in data) || data.pacingAnalysis is map)
-        && (!('subtitleAnalysis' in data) || data.subtitleAnalysis is map)
+        && (!('videoMetadata' in data) || isValidVideoMetadataMap(data.videoMetadata))
+        && (!('sceneAnalysis' in data) || isValidAnalysisSection(data.sceneAnalysis))
+        && (!('dialogueAnalysis' in data) || isValidAnalysisSection(data.dialogueAnalysis))
+        && (!('audioAnalysis' in data) || isValidAnalysisSection(data.audioAnalysis))
+        && (!('visualQuality' in data) || isValidAnalysisSection(data.visualQuality))
+        && (!('editingQuality' in data) || isValidAnalysisSection(data.editingQuality))
+        && (!('storytellingQuality' in data) || isValidAnalysisSection(data.storytellingQuality))
+        && (!('hookStrength' in data) || isValidAnalysisSection(data.hookStrength))
+        && (!('pacingAnalysis' in data) || isValidAnalysisSection(data.pacingAnalysis))
+        && (!('subtitleAnalysis' in data) || isValidAnalysisSection(data.subtitleAnalysis))
         && (!('improvementSuggestions' in data) || isValidBoundedMapList(data.improvementSuggestions, 20))
         && (!('evidence' in data) || isValidBoundedMapList(data.evidence, 25))
         && (!('limitations' in data) || isValidBoundedStringList(data.limitations, 10))
@@ -288,10 +320,20 @@ service cloud.firestore {
       allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
       allow create: if isValidId(videoId) && isVerifiedUser() && isValidVideo(incoming())
         && incoming().id == videoId
+        && (!('channelId' in incoming()) || (
+          exists(/databases/$(database)/documents/channels/$(incoming().channelId))
+          && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid
+        ))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(videoId) && isOwner(existing().ownerId) && isValidVideo(incoming())
         && hasImmutableOwnershipAndTimestamps()
+        && (!('channelId' in incoming())
+          || (('channelId' in existing()) && incoming().channelId == existing().channelId)
+          || (
+            exists(/databases/$(database)/documents/channels/$(incoming().channelId))
+            && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid
+          ))
         && incoming().diff(existing()).affectedKeys().hasOnly(['channelId', 'title', 'description', 'durationSeconds', 'format', 'language', 'fileName', 'fileSizeBytes', 'mimeType', 'sha256', 'uploadStatus', 'publishedAt', 'viewCount', 'likeCount', 'commentCount', 'updatedAt']);
       allow delete: if isValidId(videoId) && isOwner(existing().ownerId);
     }
@@ -335,6 +377,8 @@ service cloud.firestore {
         && incoming().id == comparisonId
         && exists(/databases/$(database)/documents/videos/$(incoming().targetVideoId))
         && get(/databases/$(database)/documents/videos/$(incoming().targetVideoId)).data.ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/videos/$(incoming().baselineVideoId))
+        && get(/databases/$(database)/documents/videos/$(incoming().baselineVideoId)).data.ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(comparisonId) && isOwner(existing().ownerId) && isValidVideoComparison(incoming())
@@ -380,6 +424,8 @@ service cloud.firestore {
         && incoming().id == reportId
         && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
         && get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/video_analyses/$(incoming().analysisId))
+        && get(/databases/$(database)/documents/video_analyses/$(incoming().analysisId)).data.ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(reportId) && isOwner(existing().ownerId) && isValidReport(incoming())

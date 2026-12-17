@@ -12,6 +12,7 @@ export interface ServerConfig {
   youtubeClientId: string;
   youtubeClientSecret: string;
   firebaseProjectId?: string;
+  sessionEncryptionKey: string;
 }
 
 export function getAppUrl(): string {
@@ -40,10 +41,17 @@ export function getServerConfig(): ServerConfig {
     youtubeClientId: (process.env['YOUTUBE_CLIENT_ID'] || '').trim(),
     youtubeClientSecret: (process.env['YOUTUBE_CLIENT_SECRET'] || '').trim(),
     firebaseProjectId,
+    sessionEncryptionKey: (process.env['SESSION_ENCRYPTION_KEY'] || '').trim(),
   };
 }
 
-export function getHealthStatus(): SystemHealthStatus {
+export function getHealthStatus(persistenceHealth?: {
+  backend: string;
+  configured: boolean;
+  distributedReady: boolean;
+  status: 'READY' | 'BLOCKED';
+  reason?: string;
+}): SystemHealthStatus {
   const cfg = getServerConfig();
   const missingGemini: string[] = [];
   if (!cfg.geminiApiKey || cfg.geminiApiKey === 'MY_GEMINI_API_KEY') {
@@ -82,6 +90,7 @@ export function getHealthStatus(): SystemHealthStatus {
         status: cfg.firebaseProjectId ? 'READY' : 'FALLBACK_INDEXEDDB',
         ...(cfg.firebaseProjectId ? { projectId: cfg.firebaseProjectId } : {}),
       },
+      ...(persistenceHealth ? { persistence: persistenceHealth } : {}),
     },
   };
 }

@@ -263,6 +263,13 @@ export interface SystemHealthStatus {
       status: 'READY' | 'FALLBACK_INDEXEDDB';
       projectId?: string;
     };
+    persistence?: {
+      backend: string;
+      configured: boolean;
+      distributedReady: boolean;
+      status: 'READY' | 'BLOCKED';
+      reason?: string;
+    };
   };
 }
 

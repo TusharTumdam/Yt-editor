@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-describe('Firestore Security Rules & Blueprint Integrity (Dirty Dozen Verification)', () => {
+describe('Firestore Security Rules & Blueprint Integrity', () => {
   const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
   const blueprint = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
@@ -42,8 +42,24 @@ describe('Firestore Security Rules & Blueprint Integrity (Dirty Dozen Verificati
     expect(rulesText).toContain('function isValidId(id)');
     expect(rulesText).toContain('incoming().createdAt == request.time');
     expect(rulesText).toContain('incoming().updatedAt == request.time');
-    expect(rulesText).toContain('existing().status != \'ANALYZED\'');
-    expect(rulesText).toContain('existing().status != \'COMPLETED\'');
-    expect(rulesText).toContain('isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid)');
+    expect(rulesText).toContain("existing().status != 'ANALYZED'");
+    expect(rulesText).toContain("existing().status != 'COMPLETED'");
+    expect(rulesText).toContain(
+      'isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid)'
+    );
+  });
+
+  it('validates nested analysis sections, metadata maps, and cross-document ownership bindings', () => {
+    expect(rulesText).toContain('function isValidAnalysisSection(sec)');
+    expect(rulesText).toContain('function isValidVideoMetadataMap(meta)');
+    expect(rulesText).toContain(
+      'get(/databases/$(database)/documents/videos/$(incoming().baselineVideoId)).data.ownerId == request.auth.uid'
+    );
+    expect(rulesText).toContain(
+      'get(/databases/$(database)/documents/video_analyses/$(incoming().analysisId)).data.ownerId == request.auth.uid'
+    );
+    expect(rulesText).toContain(
+      'get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid'
+    );
   });
 });

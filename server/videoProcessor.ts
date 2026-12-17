@@ -6,57 +6,42 @@ import path from 'node:path';
 import { FileState, GoogleGenAI } from '@google/genai';
 import {
   MAX_INLINE_GEMINI_BYTES,
+  MAX_VIDEO_DURATION_SECONDS,
   buildCanonicalYouTubeWatchUrl,
+  enforceVideoAnalysisEvidenceIntegrity,
   extractYouTubeVideoId,
   isValidVideoContainerHeader,
+  sanitizeUploadFileName,
   validateVideoAnalysisResponse,
 } from '../src/lib/validators.ts';
 import type {
-  AnalysisStatus,
   StructuredVideoAnalysisPayload,
   SupportedLanguage,
   TargetRegion,
   VideoFormat,
 } from '../src/types/domain.ts';
 import { GEMINI_FAST_MODEL, GEMINI_MODEL, getServerConfig } from './config.ts';
+import {
+  JobConflictError,
+  PersistenceBlockedError,
+  QuotaExceededError,
+  type AnalysisJobRecord,
+  type PersistenceStore,
+  type StagedUploadRecord,
+} from './persistence.ts';
 
 export const UPLOAD_TMP_DIR = path.resolve(os.tmpdir(), 'nova-youtube-uploads');
+const UPLOAD_TTL_MS = 60 * 60 * 1000;
+const JOB_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_CONCURRENT_JOBS_PER_USER = Number(process.env['MAX_CONCURRENT_JOBS_PER_USER'] || 2);
+const MAX_RETRY_ATTEMPTS = 2;
 
-export interface StagedUploadRecord {
-  uploadId: string;
-  filePath: string;
-  fileName: string;
-  mimeType: string;
-  sizeBytes: number;
-  sha256: string;
-  durationSeconds: number;
-  format: VideoFormat;
-  status: AnalysisStatus;
-  createdAt: string;
-  expiresAt: number;
-}
-
-export interface AnalysisJobRecord {
-  jobId: string;
-  uploadId?: string;
-  videoId: string;
-  status: AnalysisStatus;
-  processingMode: 'FULL_VIDEO_GEMINI' | 'SAMPLED_FRAMES_FALLBACK' | 'METADATA_ONLY';
-  modelUsed: string;
-  error?: string;
-  blockedReason?: string;
-  result?: StructuredVideoAnalysisPayload;
-  createdAt: string;
-  updatedAt: string;
-}
-
-const globalJobs = globalThis as typeof globalThis & {
-  __novaStagedUploads?: Map<string, StagedUploadRecord>;
-  __novaAnalysisJobs?: Map<string, AnalysisJobRecord>;
-};
-
-export const stagedUploads = (globalJobs.__novaStagedUploads ??= new Map<string, StagedUploadRecord>());
-export const analysisJobs = (globalJobs.__novaAnalysisJobs ??= new Map<string, AnalysisJobRecord>());
+export type GeminiExecutorFn = (args: {
+  modelName: string;
+  timeoutMs: number;
+  blocks: Array<Record<string, unknown>>;
+  requireFullScores: boolean;
+}) => Promise<{ output_text?: string }>;
 
 export async function ensureUploadDir(): Promise<void> {
   await fsp.mkdir(UPLOAD_TMP_DIR, { recursive: true });
@@ -71,6 +56,17 @@ export async function cleanupTempFile(filePath: string): Promise<void> {
     await fsp.unlink(resolved);
   } catch {
     // Already deleted
+  }
+}
+
+export async function cleanupExpiredUploadsOnDisk(store: PersistenceStore): Promise<void> {
+  try {
+    const expired = await store.cleanupExpiredStagedUploads(Date.now());
+    for (const item of expired) {
+      await cleanupTempFile(item.filePath);
+    }
+  } catch {
+    // Best-effort sweep
   }
 }
 
@@ -96,16 +92,19 @@ export async function readFileHeaderBytes(filePath: string, length = 32): Promis
 }
 
 /**
- * Pure Node.js ISO-BMFF (MP4/MOV) duration extractor.
- * Walks top-level boxes without reading `mdat` payload into RAM,
- * locates `moov` -> `mvhd`, and computes duration = mvhd.duration / mvhd.timescale.
+ * Walks top-level ISO-BMFF boxes to validate structural integrity and extract duration from moov/mvhd.
  */
-export async function extractMp4DurationSeconds(filePath: string): Promise<number> {
+export async function inspectIsoBmffStructure(filePath: string): Promise<{
+  validBoxes: boolean;
+  durationSeconds: number;
+}> {
   const stat = await fsp.stat(filePath);
   const fileSize = stat.size;
   const fh = await fsp.open(filePath, 'r');
   try {
     let offset = 0;
+    let sawKnownBox = false;
+    let durationSeconds = 0;
     const headerBuf = Buffer.alloc(16);
 
     while (offset + 8 <= fileSize) {
@@ -118,34 +117,50 @@ export async function extractMp4DurationSeconds(filePath: string): Promise<numbe
       let boxSize = size32;
       let headerSize = 8;
       if (size32 === 1) {
-        if (bytesRead < 16) break;
-        const bigSize = Number(headerBuf.readBigUInt64BE(8));
-        boxSize = bigSize;
+        if (bytesRead < 16) return { validBoxes: false, durationSeconds: 0 };
+        boxSize = Number(headerBuf.readBigUInt64BE(8));
         headerSize = 16;
       } else if (size32 === 0) {
         boxSize = fileSize - offset;
       }
 
       if (boxSize < headerSize || offset + boxSize > fileSize) {
-        break;
+        return { validBoxes: false, durationSeconds: 0 };
+      }
+
+      if (/^[\x20-\x7e]{4}$/.test(boxType)) {
+        if (['ftyp', 'moov', 'mdat', 'free', 'skip', 'wide'].includes(boxType)) {
+          sawKnownBox = true;
+        }
+      } else {
+        return { validBoxes: false, durationSeconds: 0 };
       }
 
       if (boxType === 'moov') {
-        // Guard against pathological moov boxes > 25MB
         const moovLen = Math.min(boxSize - headerSize, 25 * 1024 * 1024);
         const moovBuf = Buffer.alloc(moovLen);
         await fh.read(moovBuf, 0, moovLen, offset + headerSize);
         const duration = parseMvhdFromMoov(moovBuf);
-        if (duration > 0) return Math.round(duration * 100) / 100;
-        break;
+        if (duration > 0) {
+          durationSeconds = Math.round(duration * 100) / 100;
+        }
       }
 
       offset += boxSize;
     }
-    return 0;
+
+    return {
+      validBoxes: sawKnownBox && offset === fileSize,
+      durationSeconds,
+    };
   } finally {
     await fh.close();
   }
+}
+
+export async function extractMp4DurationSeconds(filePath: string): Promise<number> {
+  const { durationSeconds } = await inspectIsoBmffStructure(filePath);
+  return durationSeconds;
 }
 
 function parseMvhdFromMoov(moovBuf: Buffer): number {
@@ -174,6 +189,8 @@ function parseMvhdFromMoov(moovBuf: Buffer): number {
 }
 
 export async function validateAndInspectStagedFile(params: {
+  store: PersistenceStore;
+  ownerUid: string;
   uploadId: string;
   filePath: string;
   fileName: string;
@@ -181,7 +198,8 @@ export async function validateAndInspectStagedFile(params: {
   sizeBytes: number;
   clientDurationSeconds?: number;
 }): Promise<StagedUploadRecord> {
-  const lowerName = params.fileName.toLowerCase();
+  const sanitizedFileName = sanitizeUploadFileName(params.fileName);
+  const lowerName = sanitizedFileName.toLowerCase();
   const ext = lowerName.endsWith('.webm') ? '.webm' : lowerName.endsWith('.mov') ? '.mov' : '.mp4';
   const header = await readFileHeaderBytes(params.filePath, 16);
   if (!isValidVideoContainerHeader(header, ext)) {
@@ -189,15 +207,30 @@ export async function validateAndInspectStagedFile(params: {
     throw new Error('File header is not a valid MP4, MOV, or WebM video container.');
   }
 
-  const sha256 = await computeFileSha256(params.filePath);
-  const parsedDuration = ext === '.webm' ? 0 : await extractMp4DurationSeconds(params.filePath);
-  const durationSeconds =
-    parsedDuration > 0
-      ? parsedDuration
-      : Number.isFinite(params.clientDurationSeconds) && (params.clientDurationSeconds ?? 0) > 0
-        ? Math.round((params.clientDurationSeconds ?? 0) * 100) / 100
-        : 0;
+  let parsedDuration = 0;
+  if (ext !== '.webm') {
+    const structure = await inspectIsoBmffStructure(params.filePath);
+    if (!structure.validBoxes) {
+      await cleanupTempFile(params.filePath);
+      throw new Error('Malformed MP4/MOV container box structure rejected.');
+    }
+    parsedDuration = structure.durationSeconds;
+  }
 
+  const clientDur =
+    Number.isFinite(params.clientDurationSeconds) && (params.clientDurationSeconds ?? 0) > 0
+      ? Math.round((params.clientDurationSeconds ?? 0) * 100) / 100
+      : 0;
+  const durationSeconds = parsedDuration > 0 ? parsedDuration : clientDur;
+
+  if (durationSeconds > MAX_VIDEO_DURATION_SECONDS) {
+    await cleanupTempFile(params.filePath);
+    throw new Error(
+      `Video duration (${Math.round(durationSeconds)}s) exceeds the ${MAX_VIDEO_DURATION_SECONDS}s limit.`
+    );
+  }
+
+  const sha256 = await computeFileSha256(params.filePath);
   const format: VideoFormat = durationSeconds > 0 && durationSeconds <= 60 ? 'shorts' : 'long';
   const normalizedMime = (params.mimeType || '').split(';')[0].trim().toLowerCase();
   const resolvedMime =
@@ -206,8 +239,10 @@ export async function validateAndInspectStagedFile(params: {
 
   const record: StagedUploadRecord = {
     uploadId: params.uploadId,
+    ownerUid: params.ownerUid,
+    originalFileName: params.fileName.slice(0, 255),
+    sanitizedFileName,
     filePath: params.filePath,
-    fileName: params.fileName,
     mimeType: resolvedMime,
     sizeBytes: params.sizeBytes,
     sha256,
@@ -215,10 +250,11 @@ export async function validateAndInspectStagedFile(params: {
     format,
     status: 'UPLOADED',
     createdAt: new Date().toISOString(),
-    expiresAt: Date.now() + 60 * 60 * 1000,
+    expiresAt: Date.now() + UPLOAD_TTL_MS,
   };
 
-  stagedUploads.set(params.uploadId, record);
+  await params.store.saveStagedUpload(record);
+  await cleanupExpiredUploadsOnDisk(params.store);
   return record;
 }
 
@@ -226,28 +262,28 @@ const ANALYSIS_SECTION_SCHEMA = {
   type: 'object',
   properties: {
     score: {
-      type: ['number', 'null'],
+      type: ['integer', 'null'],
       minimum: 0,
       maximum: 100,
-      description: 'Integer score on a 0 to 100 scale (e.g., 78, never 0-10), or null if unavailable.',
+      description: 'Integer score on a 0 to 100 scale (never 0-10), or null if unavailable.',
     },
     summary: { type: 'string' },
     findings: { type: 'array', items: { type: 'string' } },
     timestamped_observations: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Specific timestamped observations formatted like "[00:02 - 00:08] Observation..."',
+      description: 'Timestamped observations grounded strictly in observed evidence.',
     },
     actionable_feedback: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Concrete, actionable fixes for this specific quality dimension.',
+      description: 'Concrete, actionable fixes grounded in observed evidence.',
     },
     toReach100: {
       type: 'array',
       items: { type: 'string' },
       description:
-        '2-3 specific, timestamped, actionable fixes showing exactly how to raise this category to 100/100 whenever score < 100 (empty array only if score === 100).',
+        'Up to 3 specific, actionable improvements when score < 100 and grounded in observed evidence (return [] if score === 100 or evidence is unavailable; never manufacture timestamps).',
     },
     epistemicType: {
       type: 'string',
@@ -269,10 +305,10 @@ const FULL_MULTIMODAL_SECTION_SCHEMA = {
   type: 'object',
   properties: {
     score: {
-      type: 'number',
+      type: 'integer',
       minimum: 0,
       maximum: 100,
-      description: 'Required integer score on a 0 to 100 scale (e.g., 78, never 0-10 and never null).',
+      description: 'Required integer score on a 0 to 100 scale (never 0-10 and never null).',
     },
     summary: {
       type: 'string',
@@ -281,23 +317,23 @@ const FULL_MULTIMODAL_SECTION_SCHEMA = {
     findings: {
       type: 'array',
       items: { type: 'string' },
-      description: '2-3 specific findings observed in the video/audio.',
+      description: 'Specific findings observed in the video/audio.',
     },
     timestamped_observations: {
       type: 'array',
       items: { type: 'string' },
-      description: '2-3 timestamped observations formatted like "[00:02 - 00:08] Specific visual/audio event".',
+      description: 'Timestamped observations formatted like "[00:02 - 00:08] Observed visual/audio event".',
     },
     actionable_feedback: {
       type: 'array',
       items: { type: 'string' },
-      description: '1-3 concrete editing, audio, visual, or delivery fixes for this dimension.',
+      description: 'Concrete editing, audio, visual, or delivery fixes for this dimension.',
     },
     toReach100: {
       type: 'array',
       items: { type: 'string' },
       description:
-        '2-3 specific, timestamped, actionable fixes showing exactly how to reach 100/100 in this category whenever score is below 100 (empty array only if score === 100).',
+        'Up to 3 specific, timestamped, actionable fixes showing how to improve toward 100/100 when score < 100 and grounded in actual evidence (return [] if score === 100). Never invent timestamps.',
     },
     epistemicType: {
       type: 'string',
@@ -367,7 +403,17 @@ export function buildStructuredVideoAnalysisSchema(requireFullScores: boolean) {
             title: { type: 'string' },
             category: {
               type: 'string',
-              enum: ['HOOK', 'PACING', 'DIALOGUE', 'AUDIO', 'VISUAL', 'EDITING', 'STORYTELLING', 'SUBTITLES', 'SEO'],
+              enum: [
+                'HOOK',
+                'PACING',
+                'DIALOGUE',
+                'AUDIO',
+                'VISUAL',
+                'EDITING',
+                'STORYTELLING',
+                'SUBTITLES',
+                'SEO',
+              ],
             },
             severity: { type: 'string', enum: ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] },
             timestamp: { type: 'string' },
@@ -411,6 +457,8 @@ export function buildStructuredVideoAnalysisSchema(requireFullScores: boolean) {
 export const STRUCTURED_VIDEO_ANALYSIS_SCHEMA = buildStructuredVideoAnalysisSchema(false);
 
 export interface AnalyzeVideoRequestParams {
+  store: PersistenceStore;
+  ownerUid: string;
   jobId: string;
   uploadId?: string;
   videoId: string;
@@ -425,6 +473,7 @@ export interface AnalyzeVideoRequestParams {
   transcriptSnippet?: string;
   sampledFrames?: Array<{ timestamp: string; mimeType: string; base64Data: string }>;
   userApprovedExternalProcessing: boolean;
+  geminiExecutor?: GeminiExecutorFn;
 }
 
 async function uploadLargeVideoToGeminiFiles(
@@ -482,24 +531,35 @@ function buildAnalysisPromptText(params: {
     `Title: ${analyzeParams.title}`,
     analyzeParams.durationSeconds > 0
       ? `Duration: ${analyzeParams.durationSeconds} seconds`
-      : 'Duration: Not pre-measured — determine exact total duration directly from the video stream and keep ALL timestamps strictly within [00:00, actual end].',
+      : 'Duration: Not pre-measured — keep ALL timestamps strictly within the observed video bounds.',
     analyzeParams.description ? `Description: ${analyzeParams.description}` : '',
     analyzeParams.transcriptSnippet ? `Transcript / Dialogue excerpt:\n${analyzeParams.transcriptSnippet}` : '',
     stagedSha256 ? `SHA-256: ${stagedSha256}` : '',
     '',
-    'CRITICAL EPISTEMIC & COMPLETENESS RULES:',
+    'CRITICAL EPISTEMIC & EVIDENCE INTEGRITY RULES:',
     '1. Distinguish DIRECTLY_MEASURED facts, AI_QUALITATIVE_JUDGMENT, ESTIMATE, and UNAVAILABLE.',
-    '2. ALL numeric section scores MUST be integers on a 0 to 100 scale (e.g., 78, 84). NEVER output 0-10 scores like 8.5.',
-    '3. When processing_mode is FULL_VIDEO_GEMINI, watch and listen to the attached video file or YouTube stream directly. Base EVERY score, scene description, spoken quote, audio check, timestamp, and fix strictly on what is actually visible and audible in THIS exact video—never guess or fabricate timestamps beyond the video duration, and NEVER output "N/A - metadata only".',
-    '4. For EVERY ONE of the 9 categories (hook_strength, pacing_analysis, storytelling_quality, scene_analysis, dialogue_analysis, audio_analysis, visual_quality, editing_quality, subtitle_analysis) whose score is below 100, you MUST populate `toReach100` with AT LEAST 2 and up to 3 distinct, specific, timestamped, actionable fixes (never fewer than 2 items when score < 100) showing the creator exactly what to change to reach 100/100 (e.g., "[00:00 - 00:03] Cut the 2s fade-in and start directly on the punchline with bold kinetic text"). Return [] only if score is exactly 100.',
-    '5. If processing_mode is SAMPLED_FRAMES_FALLBACK, NEVER claim continuous scene-by-scene analysis; set audio_analysis.score to null unless transcript/audio evidence is present, and state limitations honestly.',
-    '6. If processing_mode is METADATA_ONLY, set scene_analysis.score, dialogue_analysis.score, audio_analysis.score, visual_quality.score, and editing_quality.score to null with epistemicType "UNAVAILABLE".',
-    '7. Provide 3-6 concrete top-level timestamped evidence items (e.g. "00:00 - 00:03") grounded only in what was actually observed in the video/audio.',
-    '8. Tailor hook, pacing, dialogue, and subtitle guidance to India/USA retention patterns and Hindi/Hinglish/English viewer expectations.',
-    '9. Keep each section summary concise (1-2 sentences, under 280 characters) and provide 4-6 sharp improvement_suggestions.',
+    '2. ALL numeric section scores MUST be integers on a 0 to 100 scale (or null when UNAVAILABLE). NEVER output decimals or 0-10 scores.',
+    '3. When processing_mode is FULL_VIDEO_GEMINI, base every score, scene description, quote, audio check, and timestamp strictly on what is actually visible and audible in the video. Never invent timestamps or fabricate findings.',
+    '4. For categories with score < 100, provide up to 3 specific `toReach100` improvements ONLY when genuinely supported by observed evidence (do NOT manufacture fixes or timestamps to satisfy a minimum count; return [] if score === 100 or evidence is unavailable).',
+    '5. If processing_mode is SAMPLED_FRAMES_FALLBACK, disclose that continuous playback and audio inspection were NOT performed, and set audio_analysis.score to null with epistemicType "UNAVAILABLE" unless transcript/audio evidence was provided.',
+    '6. If processing_mode is METADATA_ONLY, set scene_analysis.score, dialogue_analysis.score, audio_analysis.score, visual_quality.score, and editing_quality.score to null with epistemicType "UNAVAILABLE", and NEVER invent timestamps.',
+    '7. Label every suggestion honestly with its epistemicType; keep each section summary concise (1-2 sentences, under 280 chars).',
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('rate') ||
+    msg.includes('overloaded') ||
+    msg.includes('high demand') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted')
+  );
 }
 
 export async function runModularVideoAnalysis(
@@ -507,48 +567,106 @@ export async function runModularVideoAnalysis(
 ): Promise<AnalysisJobRecord> {
   const cfg = getServerConfig();
   const now = new Date().toISOString();
+  const { store } = params;
+
+  let staged: StagedUploadRecord | null = null;
+  if (params.uploadId) {
+    staged = await store.getStagedUpload(params.uploadId);
+    if (!staged) {
+      throw Object.assign(new Error('Staged upload not found or expired.'), { statusCode: 404 });
+    }
+    if (staged.ownerUid !== params.ownerUid) {
+      throw Object.assign(new Error('Forbidden: You do not own this staged upload.'), {
+        statusCode: 403,
+      });
+    }
+  }
+
+  const resolvedYoutubeId = extractYouTubeVideoId(params.youtubeVideoId || params.youtubeUrl || '');
+  const dedupeKey = params.uploadId
+    ? `upload:${params.uploadId}`
+    : resolvedYoutubeId
+      ? `yt:${resolvedYoutubeId}`
+      : undefined;
+
+  const initialJob: AnalysisJobRecord = {
+    jobId: params.jobId,
+    ownerUid: params.ownerUid,
+    ...(params.uploadId ? { uploadId: params.uploadId } : {}),
+    videoId: params.videoId,
+    ...(resolvedYoutubeId ? { youtubeVideoId: resolvedYoutubeId } : {}),
+    status: 'QUEUED',
+    processingMode: 'METADATA_ONLY',
+    modelUsed: GEMINI_FAST_MODEL,
+    ...(staged?.sha256 ? { sourceSha256: staged.sha256 } : {}),
+    attempts: 0,
+    maxAttempts: MAX_RETRY_ATTEMPTS + 1,
+    createdAt: now,
+    updatedAt: now,
+    expiresAt: Date.now() + JOB_TTL_MS,
+  };
+
+  try {
+    await store.createQueuedJob(initialJob, {
+      maxConcurrentPerUser: MAX_CONCURRENT_JOBS_PER_USER,
+      dedupeKey,
+    });
+  } catch (err) {
+    if (
+      err instanceof PersistenceBlockedError ||
+      err instanceof JobConflictError ||
+      err instanceof QuotaExceededError
+    ) {
+      throw err;
+    }
+    throw err;
+  }
 
   if (!params.userApprovedExternalProcessing) {
-    const blocked: AnalysisJobRecord = {
-      jobId: params.jobId,
-      uploadId: params.uploadId,
-      videoId: params.videoId,
+    const blocked = await store.transitionJobState(params.jobId, params.ownerUid, ['QUEUED'], {
       status: 'BLOCKED',
-      processingMode: 'METADATA_ONLY',
-      modelUsed: GEMINI_MODEL,
       blockedReason:
         'User approval is required before transmitting video frames, URLs, or files to external Gemini AI processing.',
-      createdAt: now,
-      updatedAt: now,
-    };
-    analysisJobs.set(params.jobId, blocked);
-    return blocked;
+    });
+    return (
+      blocked || {
+        ...initialJob,
+        status: 'BLOCKED',
+        blockedReason: 'User approval is required.',
+      }
+    );
   }
 
-  if (!cfg.geminiApiKey || cfg.geminiApiKey === 'MY_GEMINI_API_KEY') {
-    const blocked: AnalysisJobRecord = {
-      jobId: params.jobId,
-      uploadId: params.uploadId,
-      videoId: params.videoId,
+  const usingCustomExecutor = Boolean(params.geminiExecutor);
+  if (!usingCustomExecutor && (!cfg.geminiApiKey || cfg.geminiApiKey === 'MY_GEMINI_API_KEY')) {
+    const blocked = await store.transitionJobState(params.jobId, params.ownerUid, ['QUEUED'], {
       status: 'BLOCKED',
-      processingMode: 'METADATA_ONLY',
-      modelUsed: GEMINI_MODEL,
       blockedReason: 'Missing GEMINI_API_KEY in Settings > Secrets.',
-      createdAt: now,
-      updatedAt: now,
-    };
-    analysisJobs.set(params.jobId, blocked);
-    return blocked;
+    });
+    return (
+      blocked || {
+        ...initialJob,
+        status: 'BLOCKED',
+        blockedReason: 'Missing GEMINI_API_KEY in Settings > Secrets.',
+      }
+    );
   }
 
-  const staged = params.uploadId ? stagedUploads.get(params.uploadId) : undefined;
-  const resolvedYoutubeId = extractYouTubeVideoId(params.youtubeVideoId || params.youtubeUrl || '');
-  const canonicalYoutubeUrl = resolvedYoutubeId ? buildCanonicalYouTubeWatchUrl(resolvedYoutubeId) : null;
-
-  const ai = new GoogleGenAI({
-    apiKey: cfg.geminiApiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  await store.transitionJobState(params.jobId, params.ownerUid, ['QUEUED'], {
+    status: 'PROCESSING',
+    attempts: 1,
   });
+  if (staged) {
+    await store.updateStagedUploadStatus(staged.uploadId, params.ownerUid, 'PROCESSING');
+  }
+
+  const canonicalYoutubeUrl = resolvedYoutubeId ? buildCanonicalYouTubeWatchUrl(resolvedYoutubeId) : null;
+  const ai = usingCustomExecutor
+    ? null
+    : new GoogleGenAI({
+        apiKey: cfg.geminiApiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
 
   let processingMode: AnalysisJobRecord['processingMode'] = 'METADATA_ONLY';
   let sourceDescription = 'Title, description, and optional transcript metadata only';
@@ -556,6 +674,7 @@ export async function runModularVideoAnalysis(
   let geminiRemoteFileName: string | null = null;
   const mediaBlocks: Array<Record<string, unknown>> = [];
   const forcedLimitations: string[] = [];
+  let totalAttempts = 1;
 
   try {
     if (staged && fs.existsSync(staged.filePath)) {
@@ -565,21 +684,30 @@ export async function runModularVideoAnalysis(
           : staged.mimeType || 'video/mp4';
 
       try {
-        // Upload local video (.mp4 / .mov / .webm) via Gemini Files API and poll until ACTIVE
-        const uploadedFile = await uploadLargeVideoToGeminiFiles(
-          ai,
-          staged.filePath,
-          effectiveMime,
-          params.title
-        );
-        geminiRemoteFileName = uploadedFile.name;
-        processingMode = 'FULL_VIDEO_GEMINI';
-        sourceDescription = `Uploaded local video file via Gemini Files API (${uploadedFile.mimeType}, state ACTIVE)`;
-        mediaBlocks.push({
-          type: 'video',
-          uri: uploadedFile.uri,
-          mime_type: uploadedFile.mimeType,
-        });
+        if (ai) {
+          const uploadedFile = await uploadLargeVideoToGeminiFiles(
+            ai,
+            staged.filePath,
+            effectiveMime,
+            params.title
+          );
+          geminiRemoteFileName = uploadedFile.name;
+          processingMode = 'FULL_VIDEO_GEMINI';
+          sourceDescription = `Uploaded local video file via Gemini Files API (${uploadedFile.mimeType}, state ACTIVE)`;
+          mediaBlocks.push({
+            type: 'video',
+            uri: uploadedFile.uri,
+            mime_type: uploadedFile.mimeType,
+          });
+        } else {
+          processingMode = 'FULL_VIDEO_GEMINI';
+          sourceDescription = `Uploaded local video file (${effectiveMime})`;
+          mediaBlocks.push({
+            type: 'video',
+            mime_type: effectiveMime,
+            sha256: staged.sha256,
+          });
+        }
       } catch (filesErr) {
         if (staged.sizeBytes <= MAX_INLINE_GEMINI_BYTES) {
           const videoBuf = await fsp.readFile(staged.filePath);
@@ -594,7 +722,7 @@ export async function runModularVideoAnalysis(
           processingMode = 'SAMPLED_FRAMES_FALLBACK';
           sourceDescription = `Sampled video frames (${params.sampledFrames.length} frames)`;
           forcedLimitations.push(
-            `Gemini Files API upload unavailable (${filesErr instanceof Error ? filesErr.message : 'upload failed'}); analyzed ${params.sampledFrames.length} representative video frames instead. Audio waveform inspection was not performed.`
+            `Gemini Files API upload unavailable (${filesErr instanceof Error ? filesErr.message : 'upload failed'}); analyzed ${params.sampledFrames.length} representative video frames instead. Continuous video and audio inspection was not performed.`
           );
           for (const frame of params.sampledFrames.slice(0, 8)) {
             mediaBlocks.push({
@@ -619,7 +747,7 @@ export async function runModularVideoAnalysis(
       processingMode = 'SAMPLED_FRAMES_FALLBACK';
       sourceDescription = `Sampled video frames (${params.sampledFrames.length} frames)`;
       forcedLimitations.push(
-        `Analyzed ${params.sampledFrames.length} representative frames. Full continuous scene-by-scene and audio waveform inspection was not performed.`
+        `Analyzed ${params.sampledFrames.length} representative frames. Continuous scene-by-scene playback and audio waveform inspection were NOT performed.`
       );
       for (const frame of params.sampledFrames.slice(0, 8)) {
         mediaBlocks.push({
@@ -631,7 +759,7 @@ export async function runModularVideoAnalysis(
     } else {
       processingMode = 'METADATA_ONLY';
       forcedLimitations.push(
-        'No local video file, YouTube URL, or frame samples were provided; analysis reflects metadata, title, description, and transcript only. Scene, dialogue, audio, visual, and editing scores are marked UNAVAILABLE (null).'
+        'No local video file, YouTube URL, or frame samples were provided; analysis reflects metadata, title, description, and transcript only. Visual, dialogue, audio, and editing scores are marked UNAVAILABLE (null).'
       );
     }
 
@@ -640,13 +768,19 @@ export async function runModularVideoAnalysis(
       timeoutMs: number,
       blocks: Array<Record<string, unknown>>,
       requireFullScores: boolean
-    ) => {
+    ): Promise<{ output_text?: string }> => {
+      if (params.geminiExecutor) {
+        return params.geminiExecutor({ modelName, timeoutMs, blocks, requireFullScores });
+      }
+      if (!ai) {
+        throw new Error('Gemini client unavailable.');
+      }
       return ai.interactions.create(
         {
           model: modelName,
           input: blocks as never,
           system_instruction:
-            'You are NOVA YOUTUBE AI, a strict, evidence-based YouTube video quality and retention analyst. When a video file or YouTube URL is attached, analyze actual visual scenes, spoken dialogue, audio mix, visual sharpness/framing, and editing cuts directly. Never output "N/A - metadata only" when video input is present, and always use 0-100 integer scores. Output concise, strictly valid JSON matching the schema.',
+            'You are NOVA YOUTUBE AI, a strict, evidence-based YouTube video quality and retention analyst. Ground every finding and timestamp strictly in observed evidence; never fabricate scores, timestamps, or audio findings. Use 0-100 integers or null when unavailable.',
           ...(modelName === GEMINI_MODEL ? { generation_config: { thinking_level: 'low' } } : {}),
           store: false,
           response_format: {
@@ -659,7 +793,7 @@ export async function runModularVideoAnalysis(
       );
     };
 
-    const runWithModelFallback = async (
+    const runWithBackoffAndFallback = async (
       blocks: Array<Record<string, unknown>>,
       preferFast: boolean,
       timeoutMs: number,
@@ -667,19 +801,30 @@ export async function runModularVideoAnalysis(
     ) => {
       const primaryModel = preferFast ? GEMINI_FAST_MODEL : GEMINI_MODEL;
       const fallbackModel = preferFast ? GEMINI_MODEL : GEMINI_FAST_MODEL;
-      let modelUsed = primaryModel;
-      let interaction;
-      try {
-        interaction = await invokeGemini(primaryModel, timeoutMs, blocks, requireFullScores);
-      } catch (primaryErr) {
-        modelUsed = fallbackModel;
+      let lastErr: unknown;
+
+      for (let attempt = 0; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+        totalAttempts = attempt + 1;
+        const targetModel = attempt === MAX_RETRY_ATTEMPTS ? fallbackModel : primaryModel;
         try {
-          interaction = await invokeGemini(fallbackModel, timeoutMs, blocks, requireFullScores);
-        } catch {
-          throw primaryErr;
+          const interaction = await invokeGemini(
+            targetModel,
+            timeoutMs,
+            blocks,
+            requireFullScores
+          );
+          return { interaction, modelUsed: targetModel };
+        } catch (err) {
+          lastErr = err;
+          if (attempt < MAX_RETRY_ATTEMPTS && (isRetryableGeminiError(err) || attempt === 0)) {
+            const backoffMs = Math.min(2000, 250 * 2 ** attempt);
+            await new Promise((r) => setTimeout(r, backoffMs));
+            continue;
+          }
+          break;
         }
       }
-      return { interaction, modelUsed };
+      throw lastErr;
     };
 
     const promptText = buildAnalysisPromptText({
@@ -690,15 +835,13 @@ export async function runModularVideoAnalysis(
     });
     const fullBlocks = [...mediaBlocks, { type: 'text', text: promptText }];
 
-    // Gemini 3.5 Flash Lite processes both Files API video URIs (~1.5s) and YouTube URLs (~10-29s)
-    // reliably within request timeouts, with GEMINI_MODEL as automatic fallback.
     const isFullMultimodal = processingMode === 'FULL_VIDEO_GEMINI';
     const preferFastModel = processingMode === 'METADATA_ONLY' || isFullMultimodal;
     const callTimeoutMs = isFullMultimodal ? 65_000 : 30_000;
 
-    let interactionResult: { interaction: Awaited<ReturnType<typeof invokeGemini>>; modelUsed: string };
+    let interactionResult: { interaction: { output_text?: string }; modelUsed: string };
     try {
-      interactionResult = await runWithModelFallback(
+      interactionResult = await runWithBackoffAndFallback(
         fullBlocks,
         preferFastModel,
         callTimeoutMs,
@@ -717,7 +860,7 @@ export async function runModularVideoAnalysis(
           processingMode: 'METADATA_ONLY',
           sourceDescription,
         });
-        interactionResult = await runWithModelFallback(
+        interactionResult = await runWithBackoffAndFallback(
           [{ type: 'text', text: fallbackPrompt }],
           true,
           30_000,
@@ -734,45 +877,28 @@ export async function runModularVideoAnalysis(
       throw new Error('Gemini returned an empty response.');
     }
 
-    const parsed = JSON.parse(rawText) as unknown;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error('Malformed AI JSON response rejected.');
+    }
+
     const validation = validateVideoAnalysisResponse(parsed);
     if (!validation.valid || !validation.data) {
       throw new Error(`Malformed AI response rejected: ${validation.errors.join('; ')}`);
     }
 
-    const payload = validation.data;
-    const sectionKeys = [
-      'scene_analysis',
-      'dialogue_analysis',
-      'audio_analysis',
-      'visual_quality',
-      'editing_quality',
-      'storytelling_quality',
-      'hook_strength',
-      'pacing_analysis',
-      'subtitle_analysis',
-    ] as const;
-    for (const key of sectionKeys) {
-      const sec = payload[key];
-      if (sec.score !== null && sec.score < 100) {
-        const existing = Array.isArray(sec.toReach100) ? [...sec.toReach100] : [];
-        if (existing.length < 2) {
-          const extras = [...(sec.actionable_feedback || []), ...(sec.findings || [])].filter(
-            (candidate) =>
-              candidate.trim().length > 0 &&
-              !existing.some((cur) => cur.toLowerCase().includes(candidate.slice(0, 24).toLowerCase()))
-          );
-          for (const extra of extras) {
-            if (existing.length >= 2) break;
-            existing.push(extra);
-          }
-        }
-        sec.toReach100 = existing.slice(0, 3);
-      } else if (sec.score === 100) {
-        sec.toReach100 = [];
-      }
-    }
+    const hasTranscriptOrAudio =
+      processingMode === 'FULL_VIDEO_GEMINI' ||
+      Boolean(params.transcriptSnippet && params.transcriptSnippet.trim().length > 0);
 
+    const payload = enforceVideoAnalysisEvidenceIntegrity(validation.data, {
+      processingMode,
+      hasTranscriptOrAudio,
+    });
+
+    const analyzedAt = new Date().toISOString();
     const { sha256: _discardedSha, ...cleanVideoMeta } = payload.video_metadata;
     const observedDuration =
       params.durationSeconds > 0
@@ -797,40 +923,62 @@ export async function runModularVideoAnalysis(
     };
     payload.limitations = Array.from(new Set([...forcedLimitations, ...payload.limitations])).slice(0, 10);
 
-    const completed: AnalysisJobRecord = {
-      jobId: params.jobId,
-      uploadId: params.uploadId,
-      videoId: params.videoId,
-      status: 'ANALYZED',
-      processingMode,
-      modelUsed: actualModelUsed,
-      result: payload,
-      createdAt: now,
-      updatedAt: new Date().toISOString(),
-    };
-    analysisJobs.set(params.jobId, completed);
-    return completed;
+    const completed = await store.transitionJobState(
+      params.jobId,
+      params.ownerUid,
+      ['PROCESSING', 'QUEUED'],
+      {
+        status: 'ANALYZED',
+        processingMode,
+        modelUsed: actualModelUsed,
+        ...(staged?.sha256 ? { sourceSha256: staged.sha256 } : {}),
+        attempts: totalAttempts,
+        result: payload,
+        updatedAt: analyzedAt,
+      }
+    );
+    return (
+      completed || {
+        ...initialJob,
+        status: 'ANALYZED',
+        processingMode,
+        modelUsed: actualModelUsed,
+        ...(staged?.sha256 ? { sourceSha256: staged.sha256 } : {}),
+        attempts: totalAttempts,
+        result: payload,
+        updatedAt: analyzedAt,
+      }
+    );
   } catch (err) {
-    const failed: AnalysisJobRecord = {
-      jobId: params.jobId,
-      uploadId: params.uploadId,
-      videoId: params.videoId,
-      status: 'FAILED',
-      processingMode,
-      modelUsed: GEMINI_MODEL,
-      error: err instanceof Error ? err.message : 'Video analysis failed.',
-      createdAt: now,
-      updatedAt: new Date().toISOString(),
-    };
-    analysisJobs.set(params.jobId, failed);
-    return failed;
+    const errorMessage = err instanceof Error ? err.message : 'Video analysis failed.';
+    const failed = await store.transitionJobState(
+      params.jobId,
+      params.ownerUid,
+      ['PROCESSING', 'QUEUED'],
+      {
+        status: 'FAILED',
+        processingMode,
+        attempts: totalAttempts,
+        error: errorMessage,
+      }
+    );
+    return (
+      failed || {
+        ...initialJob,
+        status: 'FAILED',
+        processingMode,
+        attempts: totalAttempts,
+        error: errorMessage,
+        updatedAt: new Date().toISOString(),
+      }
+    );
   } finally {
-    if (geminiRemoteFileName) {
+    if (geminiRemoteFileName && ai) {
       await ai.files.delete({ name: geminiRemoteFileName }).catch(() => {});
     }
     if (staged) {
       await cleanupTempFile(staged.filePath);
-      stagedUploads.delete(staged.uploadId);
+      await store.deleteStagedUpload(staged.uploadId).catch(() => {});
     }
   }
 }
@@ -841,19 +989,22 @@ export async function generateSeoWithGemini(params: {
   language: SupportedLanguage;
   targetRegion: TargetRegion;
   existingTitle?: string;
+  seoExecutor?: (args: { modelName: string; timeoutMs: number }) => Promise<{ output_text?: string }>;
 }) {
   const cfg = getServerConfig();
-  if (!cfg.geminiApiKey || cfg.geminiApiKey === 'MY_GEMINI_API_KEY') {
+  if (!params.seoExecutor && (!cfg.geminiApiKey || cfg.geminiApiKey === 'MY_GEMINI_API_KEY')) {
     return {
       blocked: true,
       reason: 'Missing GEMINI_API_KEY in Settings > Secrets.',
     };
   }
 
-  const ai = new GoogleGenAI({
-    apiKey: cfg.geminiApiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  const ai = params.seoExecutor
+    ? null
+    : new GoogleGenAI({
+        apiKey: cfg.geminiApiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
 
   const seoSchema = {
     type: 'object',
@@ -867,8 +1018,11 @@ export async function generateSeoWithGemini(params: {
     required: ['titleOptions', 'hookScripts', 'descriptionTemplate', 'tags', 'regionalNotes'],
   };
 
-  const invokeSeo = (modelName: string) =>
-    ai.interactions.create(
+  const invokeSeo = async (modelName: string) => {
+    if (params.seoExecutor) {
+      return params.seoExecutor({ modelName, timeoutMs: 25_000 });
+    }
+    return ai!.interactions.create(
       {
         model: modelName,
         input: `Generate YouTube SEO metadata and 3-second opening hooks for a ${params.format} video about "${params.topic}" in language "${params.language}" targeting region "${params.targetRegion}". ${params.existingTitle ? `Current draft title: ${params.existingTitle}.` : ''} Keep suggestions concise and do not fabricate search volume numbers.`,
@@ -884,11 +1038,13 @@ export async function generateSeoWithGemini(params: {
       },
       { signal: AbortSignal.timeout(25_000) }
     );
+  };
 
   let interaction;
   try {
     interaction = await invokeSeo(GEMINI_FAST_MODEL);
   } catch {
+    await new Promise((r) => setTimeout(r, 300));
     interaction = await invokeSeo(GEMINI_MODEL);
   }
 
@@ -896,3 +1052,5 @@ export async function generateSeoWithGemini(params: {
   if (!raw) throw new Error('Empty SEO response from Gemini.');
   return { blocked: false, data: JSON.parse(raw) };
 }
+
+export type { StructuredVideoAnalysisPayload };

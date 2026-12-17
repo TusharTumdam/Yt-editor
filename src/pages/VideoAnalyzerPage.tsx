@@ -25,6 +25,7 @@ import {
   validateVideoFileInput,
 } from '../lib/validators.ts';
 import { getActiveOwnerId, saveRecord } from '../services/db/repository.ts';
+import { getFirebaseIdToken } from '../services/firebase.ts';
 import { youtubeFetch } from '../services/youtubeSession.ts';
 import type {
   AnalysisStatus,
@@ -241,9 +242,8 @@ export function VideoAnalyzerPage({
       const stagedId = uploadReceipt.uploadId;
       setUploadReceipt(null);
       if (!silent) setJobStatus(null);
-      await fetch(`/api/video/upload/${stagedId}`, {
+      await youtubeFetch(`/api/video/upload/${stagedId}`, {
         method: 'DELETE',
-        credentials: 'include',
       }).catch(() => {});
     }
   };
@@ -528,7 +528,12 @@ export function VideoAnalyzerPage({
 
       xhr.open('POST', '/api/video/upload');
       xhr.withCredentials = true;
-      xhr.send(formData);
+      void getFirebaseIdToken().then((idToken) => {
+        if (idToken) {
+          xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+        }
+        xhr.send(formData);
+      });
     });
   };
 
