@@ -1,7 +1,7 @@
 import 'dotenv/config';
+import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import { createApp } from './server/app.ts';
 import { getServerConfig } from './server/config.ts';
 
@@ -10,6 +10,7 @@ async function startServer() {
   const cfg = getServerConfig();
 
   if (process.env['NODE_ENV'] !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -17,9 +18,19 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    const indexPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+    }
     app.get(/.*/, (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (fs.existsSync(indexPath)) {
+        res.sendFile(indexPath);
+        return;
+      }
+      res.status(503).json({
+        status: 'BLOCKED',
+        error: 'Production frontend bundle (dist/index.html) is missing. Run npm run build first.',
+      });
     });
   }
 

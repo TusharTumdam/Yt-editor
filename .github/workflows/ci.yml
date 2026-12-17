@@ -44,8 +44,23 @@ jobs:
       - name: Run live Firestore Emulator security rules suite
         run: firebase emulators:exec --only firestore --project demo-yt-editor "npm run test:rules"
 
-      - name: Production Vite build
+      - name: Production Vite & server build
         run: npm run build
+
+      - name: Verify production server entrypoint (node server.js)
+        run: |
+          test -f dist/index.html
+          test -f server.js
+          PORT=3999 NODE_ENV=production node server.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3999/api/health >/tmp/prod-health.json; then
+              break
+            fi
+            sleep 0.5
+          done
+          cat /tmp/prod-health.json
 
       - name: Scan source files for leaked credentials
         run: |

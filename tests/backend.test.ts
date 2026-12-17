@@ -1003,4 +1003,24 @@ describe('Production Security, Auth, Persistence, OAuth & Evidence Integrity', (
       await new Promise<void>((resolve) => blockedRateSrv.close(() => resolve()));
     }
   });
+
+  it('23. ignores process.env.ALLOW_LOCAL_DISK_PERSISTENCE=1 in NODE_ENV=production and always fails closed', async () => {
+    const prevAllow = process.env['ALLOW_LOCAL_DISK_PERSISTENCE'];
+    process.env['NODE_ENV'] = 'production';
+    process.env['ALLOW_LOCAL_DISK_PERSISTENCE'] = '1';
+
+    try {
+      const storeInProd = await resolvePersistenceStoreWithOptions({
+        probeFirestore: async () => {
+          throw new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.');
+        },
+      });
+      expect(storeInProd).toBeInstanceOf(BlockedPersistenceStore);
+      expect(storeInProd.getHealthInfo().backend).toBe('blocked');
+      expect(storeInProd.getHealthInfo().status).toBe('BLOCKED');
+    } finally {
+      if (prevAllow === undefined) delete process.env['ALLOW_LOCAL_DISK_PERSISTENCE'];
+      else process.env['ALLOW_LOCAL_DISK_PERSISTENCE'] = prevAllow;
+    }
+  });
 });

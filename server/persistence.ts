@@ -1132,6 +1132,9 @@ export async function resolvePersistenceStoreWithOptions(
   opts: PersistenceResolutionOptions = {}
 ): Promise<PersistenceStore> {
   const isProd = (opts.nodeEnv ?? process.env['NODE_ENV']) === 'production';
+  if (isProd && (opts.allowLocalDiskPersistence || process.env['ALLOW_LOCAL_DISK_PERSISTENCE'] === '1')) {
+    console.warn('[Security] Ignoring ALLOW_LOCAL_DISK_PERSISTENCE=1 because NODE_ENV=production.');
+  }
   const cfg = getServerConfig();
   const projectId =
     opts.firebaseProjectId !== undefined ? opts.firebaseProjectId : cfg.firebaseProjectId;
