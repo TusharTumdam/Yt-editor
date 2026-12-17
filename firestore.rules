@@ -517,8 +517,7 @@ service cloud.firestore {
       return d.id == analysisId
         && d.createdAt == now
         && d.updatedAt == now
-        && isValidVideoAnalysis(d, uid)
-        && ownsVideo(d.videoId, uid);
+        && isValidVideoAnalysis(d, uid);
     }
 
     function canUpdateVideoAnalysis(d, ex, uid, now) {
@@ -532,8 +531,7 @@ service cloud.firestore {
       return d.id == auditId
         && d.createdAt == now
         && d.updatedAt == now
-        && isValidChannelAudit(d, uid)
-        && ownsChannel(d.channelId, uid);
+        && isValidChannelAudit(d, uid);
     }
 
     function canUpdateChannelAudit(d, ex, uid, now) {
@@ -547,9 +545,7 @@ service cloud.firestore {
       return d.id == comparisonId
         && d.createdAt == now
         && d.updatedAt == now
-        && isValidVideoComparison(d, uid)
-        && ownsVideo(d.targetVideoId, uid)
-        && ownsVideo(d.baselineVideoId, uid);
+        && isValidVideoComparison(d, uid);
     }
 
     function canUpdateVideoComparison(d, ex, uid, now) {
@@ -562,8 +558,7 @@ service cloud.firestore {
       return d.id == historyId
         && d.createdAt == now
         && d.updatedAt == now
-        && isValidImprovementHistory(d, uid)
-        && ownsVideo(d.videoId, uid);
+        && isValidImprovementHistory(d, uid);
     }
 
     function canUpdateImprovementHistory(d, ex, uid, now) {
@@ -576,8 +571,7 @@ service cloud.firestore {
       return d.id == performanceId
         && d.createdAt == now
         && d.updatedAt == now
-        && isValidActualPerformance(d, uid)
-        && ownsVideo(d.videoId, uid);
+        && isValidActualPerformance(d, uid);
     }
 
     function canUpdateActualPerformance(d, ex, uid, now) {
@@ -590,9 +584,7 @@ service cloud.firestore {
       return d.id == reportId
         && d.createdAt == now
         && d.updatedAt == now
-        && isValidReport(d, uid)
-        && ownsVideo(d.videoId, uid)
-        && ownsAnalysis(d.analysisId, uid);
+        && isValidReport(d, uid);
     }
 
     function canUpdateReport(d, ex, uid, now) {

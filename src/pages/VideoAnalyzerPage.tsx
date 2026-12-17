@@ -425,115 +425,118 @@ export function VideoAnalyzerPage({
     dur: number,
     existingVideo?: Video
   ): Promise<UploadReceipt> => {
-    return new Promise((resolve, reject) => {
+    return new Promise(async (resolve, reject) => {
       setError(null);
       setUploading(true);
       setUploadProgress(0);
 
-      const formData = new FormData();
-      formData.append('video', file);
-      formData.append('durationSeconds', String(dur));
-
-      const xhr = new XMLHttpRequest();
-      xhrRef.current = xhr;
-
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) {
-          setUploadProgress(Math.round((ev.loaded / ev.total) * 100));
+      try {
+        const initResp = await youtubeFetch('/api/video/upload/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: file.name,
+            fileSize: file.size,
+            mimeType: file.type,
+            durationSeconds: dur,
+          }),
+        });
+        if (!initResp.ok) {
+          const errData = await initResp.json().catch(() => ({}));
+          throw new Error(errData.error || `Upload initialization failed (HTTP ${initResp.status} ${initResp.statusText})`);
         }
-      };
+        const { uploadId, chunkSize } = await initResp.json();
+        const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
 
-      xhr.onload = async () => {
-        setUploading(false);
-        xhrRef.current = null;
-        try {
-          const resp = JSON.parse(xhr.responseText) as UploadReceipt & { error?: string };
-          if (xhr.status >= 200 && xhr.status < 300) {
-            setUploadReceipt(resp);
-            setJobStatus('UPLOADED');
-            const ownerId = getActiveOwnerId();
-            const now = new Date().toISOString();
+        for (let i = 0; i < totalChunks; i++) {
+          const start = i * chunkSize;
+          const end = Math.min(file.size, start + chunkSize);
+          const chunkBlob = file.slice(start, end);
 
-            if (existingVideo) {
-              await saveRecord('videos', {
-                ...existingVideo,
-                title: (title.trim() || existingVideo.title).slice(0, 200),
-                description: (description || existingVideo.description || '').slice(0, 5000),
-                durationSeconds: resp.durationSeconds || dur || existingVideo.durationSeconds,
-                format: resp.format || existingVideo.format,
-                language,
-                fileName: resp.fileName,
-                fileSizeBytes: resp.sizeBytes,
-                mimeType: resp.mimeType,
-                sha256: resp.sha256,
-                updatedAt: now,
-              });
-            } else {
-              await saveRecord('videos', {
-                id: resp.uploadId,
-                ownerId,
-                source: 'upload',
-                title: (title.trim() || resp.fileName).slice(0, 200),
-                description: description.slice(0, 5000),
-                durationSeconds: resp.durationSeconds || dur,
-                format: resp.format,
-                language,
-                fileName: resp.fileName,
-                fileSizeBytes: resp.sizeBytes,
-                mimeType: resp.mimeType,
-                sha256: resp.sha256,
-                uploadStatus: 'UPLOADED',
-                createdAt: now,
-                updatedAt: now,
-              });
-            }
-            await onRefreshDb();
-            resolve(resp);
-          } else {
-            const msg = resp.error || 'Video upload failed.';
-            setJobStatus('FAILED');
-            setError(msg);
-            reject(new Error(msg));
+          const formData = new FormData();
+          formData.append('chunk', chunkBlob, file.name);
+          formData.append('uploadId', uploadId);
+          formData.append('chunkIndex', String(i));
+          formData.append('totalChunks', String(totalChunks));
+
+          const chunkResp = await youtubeFetch('/api/video/upload/chunk', {
+            method: 'POST',
+            body: formData,
+          });
+          if (!chunkResp.ok) {
+            const errData = await chunkResp.json().catch(() => ({}));
+            throw new Error(errData.error || `Chunk ${i + 1}/${totalChunks} upload failed (HTTP ${chunkResp.status})`);
           }
-        } catch {
-          const msg = 'Invalid server response during upload.';
-          setJobStatus('FAILED');
-          setError(msg);
-          reject(new Error(msg));
+          setUploadProgress(Math.round(((i + 1) / totalChunks) * 100));
         }
-      };
 
-      xhr.onerror = () => {
+        const completeResp = await youtubeFetch('/api/video/upload/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uploadId,
+            fileName: file.name,
+            mimeType: file.type,
+            sizeBytes: file.size,
+            durationSeconds: dur,
+            totalChunks,
+          }),
+        });
+        if (!completeResp.ok) {
+          const errData = await completeResp.json().catch(() => ({}));
+          throw new Error(errData.error || `Upload completion failed (HTTP ${completeResp.status} ${completeResp.statusText})`);
+        }
+
+        const resp = await completeResp.json() as UploadReceipt;
         setUploading(false);
-        xhrRef.current = null;
-        const msg = 'Network error interrupted video upload.';
+        setUploadReceipt(resp);
+        setJobStatus('UPLOADED');
+
+        const ownerId = getActiveOwnerId();
+        const now = new Date().toISOString();
+
+        if (existingVideo) {
+          await saveRecord('videos', {
+            ...existingVideo,
+            title: (title.trim() || existingVideo.title).slice(0, 200),
+            description: (description || existingVideo.description || '').slice(0, 5000),
+            durationSeconds: resp.durationSeconds || dur || existingVideo.durationSeconds,
+            format: resp.format || existingVideo.format,
+            language,
+            fileName: resp.fileName,
+            fileSizeBytes: resp.sizeBytes,
+            mimeType: resp.mimeType,
+            sha256: resp.sha256,
+            updatedAt: now,
+          });
+        } else {
+          await saveRecord('videos', {
+            id: resp.uploadId,
+            ownerId,
+            source: 'upload',
+            title: (title.trim() || resp.fileName).slice(0, 200),
+            description: description.slice(0, 5000),
+            durationSeconds: resp.durationSeconds || dur,
+            format: resp.format,
+            language,
+            fileName: resp.fileName,
+            fileSizeBytes: resp.sizeBytes,
+            mimeType: resp.mimeType,
+            sha256: resp.sha256,
+            uploadStatus: 'UPLOADED',
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        await onRefreshDb();
+        resolve(resp);
+      } catch (err) {
+        setUploading(false);
+        const msg = err instanceof Error ? err.message : 'Video upload failed due to network or server error.';
         setJobStatus('FAILED');
         setError(msg);
         reject(new Error(msg));
-      };
-
-      xhr.onabort = () => {
-        setUploading(false);
-        xhrRef.current = null;
-        setUploadProgress(0);
-        setJobStatus(null);
-        const wasSilent = silentAbortRef.current;
-        silentAbortRef.current = false;
-        const msg = 'Upload cancelled by user.';
-        if (!wasSilent) {
-          setError(msg);
-        }
-        reject(new Error(msg));
-      };
-
-      xhr.open('POST', '/api/video/upload');
-      xhr.withCredentials = true;
-      void getFirebaseIdToken().then((idToken) => {
-        if (idToken) {
-          xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
-        }
-        xhr.send(formData);
-      });
+      }
     });
   };
 

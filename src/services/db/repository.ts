@@ -104,7 +104,14 @@ export async function saveRecord<K extends CollectionName>(
   }
 
   const mode = getActiveStorageMode();
-  const ownerId = getActiveOwnerId();
+  let ownerId = getActiveOwnerId();
+  if (mode === 'firestore') {
+    const authUid = auth?.currentUser?.uid;
+    if (!authUid) {
+      throw new Error('Firestore write attempted while user is not authenticated.');
+    }
+    ownerId = authUid;
+  }
   const now = new Date().toISOString();
 
   const normalized = stripUndefinedDeep<CollectionTypeMap[K]>({

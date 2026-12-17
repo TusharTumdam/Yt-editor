@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -155,7 +157,8 @@ function handlePersistenceOrDomainError(err: unknown, res: Response): boolean {
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '100mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '100mb' }));
   app.use(cookieParser());
 
   const authVerifier = options.authVerifier ?? createFirebaseAuthVerifier();
@@ -599,69 +602,213 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.post('/api/video/upload', requireAuth, uploadLimiter, (req: Request, res: Response) => {
-    upload.single('video')(req, res, async (multerErr: unknown) => {
-      if (multerErr) {
-        const msg = multerErr instanceof Error ? multerErr.message : 'File upload failed.';
-        res.status(400).json({ status: 'FAILED', error: msg });
+    try {
+      upload.single('video')(req, res, async (multerErr: unknown) => {
+        try {
+          if (multerErr) {
+            const msg = multerErr instanceof Error ? multerErr.message : 'File upload failed.';
+            if (!res.headersSent) {
+              res.status(400).json({ status: 'FAILED', error: msg });
+            }
+            return;
+          }
+
+          if (!req.file) {
+            if (!res.headersSent) {
+              res.status(400).json({ status: 'FAILED', error: 'No video file provided in "video" field.' });
+            }
+            return;
+          }
+
+          const validation = validateVideoFileInput({
+            fileName: req.file.originalname,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+          });
+
+          if (!validation.valid) {
+            await cleanupTempFile(req.file.path).catch(() => {});
+            if (!res.headersSent) {
+              res.status(400).json({ status: 'FAILED', error: validation.error });
+            }
+            return;
+          }
+
+          const store = await getStore();
+          const uploadId = path.parse(req.file.filename).name;
+          const rawDur = Number(req.body?.['durationSeconds'] || 0);
+          const clientDuration =
+            Number.isFinite(rawDur) && rawDur >= 0 && rawDur <= MAX_VIDEO_DURATION_SECONDS ? rawDur : 0;
+
+          const staged = await validateAndInspectStagedFile({
+            store,
+            ownerUid: req.user!.uid,
+            uploadId,
+            filePath: req.file.path,
+            fileName: req.file.originalname,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+            clientDurationSeconds: clientDuration,
+          });
+
+          if (!res.headersSent) {
+            res.status(201).json({
+              status: 'UPLOADED',
+              uploadId: staged.uploadId,
+              fileName: staged.sanitizedFileName,
+              mimeType: staged.mimeType,
+              sizeBytes: staged.sizeBytes,
+              sha256: staged.sha256,
+              durationSeconds: staged.durationSeconds,
+              format: staged.format,
+              createdAt: staged.createdAt,
+            });
+          }
+        } catch (err) {
+          if (req.file?.path) {
+            await cleanupTempFile(req.file.path).catch(() => {});
+          }
+          if (!res.headersSent) {
+            if (handlePersistenceOrDomainError(err, res)) return;
+            res.status(400).json({
+              status: 'FAILED',
+              error: err instanceof Error ? err.message : 'Video inspection failed.',
+            });
+          }
+        }
+      });
+    } catch (outerErr) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          status: 'FAILED',
+          error: outerErr instanceof Error ? outerErr.message : 'Internal server upload error.',
+        });
+      }
+    }
+  });
+
+  // Chunked upload endpoints to prevent connection drops / timeout on large files
+  app.post('/api/video/upload/init', requireAuth, uploadLimiter, (req: Request, res: Response) => {
+    try {
+      const uploadId = sanitizeId('vidup');
+      res.status(201).json({ uploadId, chunkSize: 2 * 1024 * 1024 });
+    } catch (err) {
+      res.status(400).json({ status: 'FAILED', error: err instanceof Error ? err.message : 'Init failed' });
+    }
+  });
+
+  app.post('/api/video/upload/chunk', requireAuth, uploadLimiter, (req: Request, res: Response) => {
+    try {
+      upload.single('chunk')(req, res, async (multerErr: unknown) => {
+        if (multerErr) {
+          const msg = multerErr instanceof Error ? multerErr.message : 'Chunk upload failed.';
+          if (!res.headersSent) res.status(400).json({ status: 'FAILED', error: msg });
+          return;
+        }
+        if (!req.file) {
+          if (!res.headersSent) res.status(400).json({ status: 'FAILED', error: 'No chunk file provided.' });
+          return;
+        }
+        const uploadId = String(req.body?.uploadId || '');
+        const chunkIndex = Number(req.body?.chunkIndex);
+        if (!isValidFirestoreId(uploadId) || !Number.isFinite(chunkIndex) || chunkIndex < 0) {
+          await cleanupTempFile(req.file.path).catch(() => {});
+          if (!res.headersSent) res.status(400).json({ status: 'FAILED', error: 'Invalid uploadId or chunkIndex.' });
+          return;
+        }
+        const targetPath = path.join(UPLOAD_TMP_DIR, `${uploadId}_chunk_${chunkIndex}`);
+        await ensureUploadDir();
+        await fsp.rename(req.file.path, targetPath);
+        if (!res.headersSent) {
+          res.json({ ok: true, chunkIndex });
+        }
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({ status: 'FAILED', error: err instanceof Error ? err.message : 'Chunk error' });
+      }
+    }
+  });
+
+  app.post('/api/video/upload/complete', requireAuth, uploadLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        uploadId?: string;
+        fileName?: string;
+        mimeType?: string;
+        sizeBytes?: number;
+        durationSeconds?: number;
+        totalChunks?: number;
+      };
+      const uploadId = String(body?.uploadId || '');
+      const totalChunks = Number(body?.totalChunks);
+      const fileName = String(body?.fileName || 'video.mp4');
+      const mimeType = String(body?.mimeType || 'video/mp4');
+      const durationSeconds = Number(body?.durationSeconds || 0);
+
+      if (!isValidFirestoreId(uploadId) || !Number.isFinite(totalChunks) || totalChunks <= 0) {
+        res.status(400).json({ status: 'FAILED', error: 'Invalid upload completion parameters.' });
         return;
       }
 
-      if (!req.file) {
-        res.status(400).json({ status: 'FAILED', error: 'No video file provided in "video" field.' });
-        return;
+      const lower = fileName.toLowerCase();
+      const ext = lower.endsWith('.mov') ? '.mov' : lower.endsWith('.webm') ? '.webm' : '.mp4';
+      const finalPath = path.join(UPLOAD_TMP_DIR, `${uploadId}${ext}`);
+
+      await ensureUploadDir();
+      const writeStream = fs.createWriteStream(finalPath);
+      let totalSize = 0;
+
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkPath = path.join(UPLOAD_TMP_DIR, `${uploadId}_chunk_${i}`);
+        if (!fs.existsSync(chunkPath)) {
+          writeStream.destroy();
+          await cleanupTempFile(finalPath).catch(() => {});
+          res.status(400).json({ status: 'FAILED', error: `Missing upload chunk index ${i}.` });
+          return;
+        }
+        const buf = await fsp.readFile(chunkPath);
+        totalSize += buf.length;
+        writeStream.write(buf);
+      }
+      writeStream.end();
+
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkPath = path.join(UPLOAD_TMP_DIR, `${uploadId}_chunk_${i}`);
+        await fsp.unlink(chunkPath).catch(() => {});
       }
 
-      const validation = validateVideoFileInput({
-        fileName: req.file.originalname,
-        mimeType: req.file.mimetype,
-        sizeBytes: req.file.size,
+      const store = await getStore();
+      const staged = await validateAndInspectStagedFile({
+        store,
+        ownerUid: req.user!.uid,
+        uploadId,
+        filePath: finalPath,
+        fileName,
+        mimeType,
+        sizeBytes: totalSize,
+        clientDurationSeconds: durationSeconds,
       });
 
-      if (!validation.valid) {
-        await cleanupTempFile(req.file.path);
-        res.status(400).json({ status: 'FAILED', error: validation.error });
-        return;
-      }
-
-      try {
-        const store = await getStore();
-        const uploadId = path.parse(req.file.filename).name;
-        const rawDur = Number(req.body?.['durationSeconds'] || 0);
-        const clientDuration =
-          Number.isFinite(rawDur) && rawDur >= 0 && rawDur <= MAX_VIDEO_DURATION_SECONDS ? rawDur : 0;
-
-        const staged = await validateAndInspectStagedFile({
-          store,
-          ownerUid: req.user!.uid,
-          uploadId,
-          filePath: req.file.path,
-          fileName: req.file.originalname,
-          mimeType: req.file.mimetype,
-          sizeBytes: req.file.size,
-          clientDurationSeconds: clientDuration,
-        });
-
-        // Never expose server filesystem paths to clients
-        res.status(201).json({
-          status: 'UPLOADED',
-          uploadId: staged.uploadId,
-          fileName: staged.sanitizedFileName,
-          mimeType: staged.mimeType,
-          sizeBytes: staged.sizeBytes,
-          sha256: staged.sha256,
-          durationSeconds: staged.durationSeconds,
-          format: staged.format,
-          createdAt: staged.createdAt,
-        });
-      } catch (err) {
-        await cleanupTempFile(req.file.path);
-        if (handlePersistenceOrDomainError(err, res)) return;
+      res.status(201).json({
+        status: 'UPLOADED',
+        uploadId: staged.uploadId,
+        fileName: staged.sanitizedFileName,
+        mimeType: staged.mimeType,
+        sizeBytes: staged.sizeBytes,
+        sha256: staged.sha256,
+        durationSeconds: staged.durationSeconds,
+        format: staged.format,
+        createdAt: staged.createdAt,
+      });
+    } catch (err) {
+      if (!res.headersSent) {
         res.status(400).json({
           status: 'FAILED',
-          error: err instanceof Error ? err.message : 'Video inspection failed.',
+          error: err instanceof Error ? err.message : 'Upload completion failed.',
         });
       }
-    });
+    }
   });
 
   app.delete('/api/video/upload/:uploadId', requireAuth, async (req: Request, res: Response) => {

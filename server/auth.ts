@@ -46,7 +46,7 @@ export function createFirebaseAuthVerifier(): AuthVerifier {
         throw new Error('FIREBASE_ADMIN_UNCONFIGURED');
       }
       const auth = getAuth(app);
-      const decoded: DecodedIdToken = await auth.verifyIdToken(idToken, true);
+      const decoded: DecodedIdToken = await auth.verifyIdToken(idToken, false);
       return {
         uid: decoded.uid,
         ...(typeof decoded.email === 'string' ? { email: decoded.email } : {}),
