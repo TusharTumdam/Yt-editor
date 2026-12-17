@@ -70,11 +70,19 @@ export interface YouTubeSessionEntry {
 }
 
 export interface PersistenceHealthInfo {
-  backend: 'firestore-admin' | 'file-encrypted' | 'memory-test';
+  backend: 'firestore-admin' | 'file-encrypted' | 'blocked';
   configured: boolean;
   distributedReady: boolean;
   status: 'READY' | 'BLOCKED';
+  encryptionKeyStatus: 'READY' | 'BLOCKED';
   reason?: string;
+}
+
+export interface RateLimitCheckResult {
+  allowed: boolean;
+  retryAfterSeconds: number;
+  distributed: boolean;
+  remaining: number;
 }
 
 export class PersistenceBlockedError extends Error {
@@ -102,14 +110,93 @@ export class QuotaExceededError extends Error {
   }
 }
 
+const WEAK_KEY_PATTERNS = [
+  /^my_/i,
+  /changeme/i,
+  /placeholder/i,
+  /your[_-]?secret/i,
+  /default/i,
+  /example/i,
+  /^test/i,
+  /123456/,
+];
+
+let devEphemeralRandomKey: Buffer | null = null;
+
+export function validateSessionEncryptionKey(rawKey: string | undefined): {
+  valid: boolean;
+  key?: Buffer;
+  reason?: string;
+} {
+  const trimmed = (rawKey || '').trim();
+  if (!trimmed) {
+    return { valid: false, reason: 'SESSION_ENCRYPTION_KEY is missing.' };
+  }
+  for (const pattern of WEAK_KEY_PATTERNS) {
+    if (pattern.test(trimmed)) {
+      return { valid: false, reason: 'SESSION_ENCRYPTION_KEY resembles a placeholder or weak value.' };
+    }
+  }
+  if (/^[0-9a-f]{64,}$/i.test(trimmed)) {
+    const buf = Buffer.from(trimmed.slice(0, 64), 'hex');
+    if (new Set(buf).size < 10) {
+      return { valid: false, reason: 'SESSION_ENCRYPTION_KEY hex entropy is insufficient.' };
+    }
+    return { valid: true, key: buf };
+  }
+  if (trimmed.length < 32) {
+    return {
+      valid: false,
+      reason: 'SESSION_ENCRYPTION_KEY must be at least 32 characters (or 64 hex chars).',
+    };
+  }
+  if (new Set(trimmed).size < 12) {
+    return {
+      valid: false,
+      reason: 'SESSION_ENCRYPTION_KEY lacks character entropy (at least 12 distinct characters required).',
+    };
+  }
+  return { valid: true, key: crypto.createHash('sha256').update(trimmed, 'utf8').digest() };
+}
+
+export function getEncryptionKeyStatus(): {
+  status: 'READY' | 'BLOCKED';
+  reason?: string;
+} {
+  const raw = process.env['SESSION_ENCRYPTION_KEY'];
+  const check = validateSessionEncryptionKey(raw);
+  if (!check.valid) {
+    return { status: 'BLOCKED', reason: check.reason };
+  }
+  return { status: 'READY' };
+}
+
 export function getEncryptionKey(): Buffer {
-  const cfg = getServerConfig();
-  const raw =
-    cfg.sessionEncryptionKey ||
-    process.env['SESSION_ENCRYPTION_KEY'] ||
-    process.env['ENCRYPTION_KEY'] ||
-    `${cfg.appUrl}|${cfg.firebaseProjectId || 'local'}|${process.env['APPLET_ID'] || 'nova-yt'}`;
-  return crypto.createHash('sha256').update(raw, 'utf8').digest();
+  const isProd = process.env['NODE_ENV'] === 'production';
+  const raw = process.env['SESSION_ENCRYPTION_KEY'];
+  const check = validateSessionEncryptionKey(raw);
+
+  if (check.valid && check.key) {
+    return check.key;
+  }
+
+  // Invalid non-empty keys fail closed in ALL environments (never silently ignored)
+  if (raw && raw.trim().length > 0) {
+    throw new PersistenceBlockedError(`Invalid SESSION_ENCRYPTION_KEY: ${check.reason}`);
+  }
+
+  // Production ALWAYS fails closed when SESSION_ENCRYPTION_KEY is missing
+  if (isProd) {
+    throw new PersistenceBlockedError(
+      'SESSION_ENCRYPTION_KEY is required in NODE_ENV=production.'
+    );
+  }
+
+  // Explicit opt-in required or ephemeral CSPRNG key strictly scoped to current dev process
+  if (!devEphemeralRandomKey) {
+    devEphemeralRandomKey = crypto.randomBytes(32);
+  }
+  return devEphemeralRandomKey;
 }
 
 export function encryptSecret(plaintext: string): string {
@@ -122,8 +209,8 @@ export function encryptSecret(plaintext: string): string {
 }
 
 export function decryptSecret(encoded: string): string {
-  if (!encoded.startsWith('v1:')) {
-    return encoded;
+  if (typeof encoded !== 'string' || !encoded.startsWith('v1:')) {
+    throw new Error('Plaintext or legacy unencrypted secret rejected; re-authentication required.');
   }
   const parts = encoded.split(':');
   if (parts.length !== 4) {
@@ -133,9 +220,37 @@ export function decryptSecret(encoded: string): string {
   const iv = Buffer.from(parts[1], 'base64');
   const tag = Buffer.from(parts[2], 'base64');
   const ciphertext = Buffer.from(parts[3], 'base64');
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error('Invalid AES-GCM envelope parameters.');
+  }
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
+export function parseEncryptedYouTubeSessionRecord(raw: Record<string, unknown>): YouTubeSessionEntry {
+  if (typeof raw['accessToken'] === 'string' || typeof raw['refreshToken'] === 'string') {
+    throw new Error('Plaintext legacy OAuth token record rejected.');
+  }
+  if (typeof raw['accessTokenEnc'] !== 'string' || !raw['accessTokenEnc'].startsWith('v1:')) {
+    throw new Error('Missing or unencrypted accessTokenEnc in OAuth session.');
+  }
+  if (
+    raw['refreshTokenEnc'] !== undefined &&
+    (typeof raw['refreshTokenEnc'] !== 'string' || !raw['refreshTokenEnc'].startsWith('v1:'))
+  ) {
+    throw new Error('Unencrypted refreshTokenEnc in OAuth session.');
+  }
+  return {
+    ownerUid: String(raw['ownerUid'] || ''),
+    accessToken: decryptSecret(raw['accessTokenEnc']),
+    ...(typeof raw['refreshTokenEnc'] === 'string'
+      ? { refreshToken: decryptSecret(raw['refreshTokenEnc']) }
+      : {}),
+    expiresAt: Number(raw['expiresAt'] || 0),
+    scope: String(raw['scope'] || ''),
+    connectedAt: String(raw['connectedAt'] || ''),
+  };
 }
 
 export interface PersistenceStore {
@@ -173,10 +288,15 @@ export interface PersistenceStore {
   getYouTubeSession(sessionId: string): Promise<YouTubeSessionEntry | null>;
   deleteYouTubeSession(sessionId: string): Promise<void>;
 
-  // Reports & Quotas
+  // Reports, Quotas & Rate Limits
   saveReport(report: Report): Promise<void>;
   listReportsByOwner(ownerUid: string, limit?: number): Promise<Report[]>;
   consumeDailyQuota(ownerUid: string, quotaType: 'analysis' | 'seo', maxPerDay: number): Promise<void>;
+  consumeRateLimit(
+    bucketKey: string,
+    windowMs: number,
+    maxRequests: number
+  ): Promise<RateLimitCheckResult>;
 }
 
 const JOB_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -194,11 +314,12 @@ interface SerializedEncryptedDiskState {
   >;
   reports: Report[];
   quotas: Record<string, { analysis: number; seo: number; updatedAt: string }>;
+  rateLimits: Record<string, { count: number; resetAt: number }>;
 }
 
 /**
- * AES-256-GCM encrypted disk-backed persistence store for single-instance survival across restarts
- * and deterministic tests. Not shared across multiple remote instances.
+ * AES-256-GCM encrypted local-disk persistence store strictly for explicit dev/preview single-instance mode.
+ * Never selected in NODE_ENV=production.
  */
 export class EncryptedFilePersistenceStore implements PersistenceStore {
   private readonly filePath: string;
@@ -211,14 +332,16 @@ export class EncryptedFilePersistenceStore implements PersistenceStore {
   }
 
   getHealthInfo(): PersistenceHealthInfo {
+    const encHealth = getEncryptionKeyStatus();
     return {
       backend: 'file-encrypted',
       configured: true,
       distributedReady: false,
       status: 'BLOCKED',
+      encryptionKeyStatus: encHealth.status,
       reason:
         this.healthReason ||
-        'Using single-instance encrypted local disk persistence; multi-instance shared Firestore Admin persistence is unavailable.',
+        'Using single-instance encrypted local disk persistence (preview mode); distributed multi-instance Firestore Admin persistence is unavailable.',
     };
   }
 
@@ -230,6 +353,7 @@ export class EncryptedFilePersistenceStore implements PersistenceStore {
       youtubeSessions: {},
       reports: [],
       quotas: {},
+      rateLimits: {},
     };
   }
 
@@ -246,6 +370,7 @@ export class EncryptedFilePersistenceStore implements PersistenceStore {
         youtubeSessions: parsed.youtubeSessions || {},
         reports: Array.isArray(parsed.reports) ? parsed.reports : [],
         quotas: parsed.quotas || {},
+        rateLimits: parsed.rateLimits || {},
       };
     } catch {
       return this.emptyState();
@@ -280,10 +405,7 @@ export class EncryptedFilePersistenceStore implements PersistenceStore {
   async getStagedUpload(uploadId: string): Promise<StagedUploadRecord | null> {
     const state = await this.readState();
     const rec = state.stagedUploads[uploadId];
-    if (!rec) return null;
-    if (rec.expiresAt <= Date.now()) {
-      return null;
-    }
+    if (!rec || rec.expiresAt <= Date.now()) return null;
     return rec;
   }
 
@@ -472,22 +594,17 @@ export class EncryptedFilePersistenceStore implements PersistenceStore {
 
   async getYouTubeSession(sessionId: string): Promise<YouTubeSessionEntry | null> {
     const state = await this.readState();
-    const raw = state.youtubeSessions[sessionId];
+    const raw = state.youtubeSessions[sessionId] as unknown as Record<string, unknown> | undefined;
     if (!raw) return null;
-    if (raw.expiresAt <= Date.now() && !raw.refreshTokenEnc) {
-      await this.deleteYouTubeSession(sessionId);
-      return null;
-    }
     try {
-      return {
-        ownerUid: raw.ownerUid,
-        accessToken: decryptSecret(raw.accessTokenEnc),
-        ...(raw.refreshTokenEnc ? { refreshToken: decryptSecret(raw.refreshTokenEnc) } : {}),
-        expiresAt: raw.expiresAt,
-        scope: raw.scope,
-        connectedAt: raw.connectedAt,
-      };
+      const parsed = parseEncryptedYouTubeSessionRecord(raw);
+      if (parsed.expiresAt <= Date.now() && !parsed.refreshToken) {
+        await this.deleteYouTubeSession(sessionId);
+        return null;
+      }
+      return parsed;
     } catch {
+      await this.deleteYouTubeSession(sessionId);
       return null;
     }
   }
@@ -539,11 +656,52 @@ export class EncryptedFilePersistenceStore implements PersistenceStore {
       await this.writeState(state);
     });
   }
+
+  async consumeRateLimit(
+    bucketKey: string,
+    windowMs: number,
+    maxRequests: number
+  ): Promise<RateLimitCheckResult> {
+    return this.runSerialized(async () => {
+      const state = await this.readState();
+      const now = Date.now();
+      for (const [k, v] of Object.entries(state.rateLimits)) {
+        if (v.resetAt <= now) delete state.rateLimits[k];
+      }
+      const existing = state.rateLimits[bucketKey];
+      if (!existing || existing.resetAt <= now) {
+        state.rateLimits[bucketKey] = { count: 1, resetAt: now + windowMs };
+        await this.writeState(state);
+        return {
+          allowed: true,
+          retryAfterSeconds: Math.ceil(windowMs / 1000),
+          distributed: false,
+          remaining: Math.max(0, maxRequests - 1),
+        };
+      }
+      if (existing.count >= maxRequests) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+          distributed: false,
+          remaining: 0,
+        };
+      }
+      existing.count += 1;
+      await this.writeState(state);
+      return {
+        allowed: true,
+        retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+        distributed: false,
+        remaining: Math.max(0, maxRequests - existing.count),
+      };
+    });
+  }
 }
 
 /**
- * Multi-instance persistent store backed by Firebase Admin Firestore with atomic transactions
- * and AES-256-GCM encryption for OAuth secrets at rest.
+ * Distributed multi-instance persistent store backed by Firebase Admin Firestore with atomic transactions,
+ * AES-256-GCM encryption for OAuth secrets at rest, and distributed rate limiting.
  */
 export class FirestoreAdminPersistenceStore implements PersistenceStore {
   private readonly db: Firestore;
@@ -553,11 +711,14 @@ export class FirestoreAdminPersistenceStore implements PersistenceStore {
   }
 
   getHealthInfo(): PersistenceHealthInfo {
+    const encHealth = getEncryptionKeyStatus();
     return {
       backend: 'firestore-admin',
       configured: true,
-      distributedReady: true,
-      status: 'READY',
+      distributedReady: encHealth.status === 'READY',
+      status: encHealth.status === 'READY' ? 'READY' : 'BLOCKED',
+      encryptionKeyStatus: encHealth.status,
+      ...(encHealth.reason ? { reason: encHealth.reason } : {}),
     };
   }
 
@@ -747,26 +908,17 @@ export class FirestoreAdminPersistenceStore implements PersistenceStore {
   async getYouTubeSession(sessionId: string): Promise<YouTubeSessionEntry | null> {
     const snap = await this.db.collection('server_youtube_sessions').doc(sessionId).get();
     if (!snap.exists) return null;
-    const data = snap.data() as {
-      ownerUid: string;
-      accessTokenEnc: string;
-      refreshTokenEnc?: string;
-      expiresAt: number;
-      scope: string;
-      connectedAt: string;
-    };
-    if (data.expiresAt <= Date.now() && !data.refreshTokenEnc) {
+    try {
+      const parsed = parseEncryptedYouTubeSessionRecord(snap.data() as Record<string, unknown>);
+      if (parsed.expiresAt <= Date.now() && !parsed.refreshToken) {
+        await snap.ref.delete();
+        return null;
+      }
+      return parsed;
+    } catch {
       await snap.ref.delete();
       return null;
     }
-    return {
-      ownerUid: data.ownerUid,
-      accessToken: decryptSecret(data.accessTokenEnc),
-      ...(data.refreshTokenEnc ? { refreshToken: decryptSecret(data.refreshTokenEnc) } : {}),
-      expiresAt: data.expiresAt,
-      scope: data.scope,
-      connectedAt: data.connectedAt,
-    };
   }
 
   async deleteYouTubeSession(sessionId: string): Promise<void> {
@@ -812,11 +964,49 @@ export class FirestoreAdminPersistenceStore implements PersistenceStore {
       });
     });
   }
+
+  async consumeRateLimit(
+    bucketKey: string,
+    windowMs: number,
+    maxRequests: number
+  ): Promise<RateLimitCheckResult> {
+    const docId = crypto.createHash('sha256').update(bucketKey).digest('hex').slice(0, 48);
+    const ref = this.db.collection('server_rate_limits').doc(docId);
+    const now = Date.now();
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = snap.exists ? (snap.data() as { count: number; resetAt: number }) : null;
+      if (!data || data.resetAt <= now) {
+        tx.set(ref, { count: 1, resetAt: now + windowMs });
+        return {
+          allowed: true,
+          retryAfterSeconds: Math.ceil(windowMs / 1000),
+          distributed: true,
+          remaining: Math.max(0, maxRequests - 1),
+        };
+      }
+      if (data.count >= maxRequests) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil((data.resetAt - now) / 1000)),
+          distributed: true,
+          remaining: 0,
+        };
+      }
+      const nextCount = data.count + 1;
+      tx.set(ref, { count: nextCount, resetAt: data.resetAt });
+      return {
+        allowed: true,
+        retryAfterSeconds: Math.max(1, Math.ceil((data.resetAt - now) / 1000)),
+        distributed: true,
+        remaining: Math.max(0, maxRequests - nextCount),
+      };
+    });
+  }
 }
 
 /**
- * Strict fail-closed wrapper when production multi-instance persistence is required
- * and Firestore Admin IAM is unavailable.
+ * Strict fail-closed persistence store returning HTTP 503 BLOCKED on any stateful operation.
  */
 export class BlockedPersistenceStore implements PersistenceStore {
   private readonly reason: string;
@@ -824,11 +1014,13 @@ export class BlockedPersistenceStore implements PersistenceStore {
     this.reason = reason;
   }
   getHealthInfo(): PersistenceHealthInfo {
+    const encHealth = getEncryptionKeyStatus();
     return {
-      backend: 'firestore-admin',
+      backend: 'blocked',
       configured: false,
       distributedReady: false,
       status: 'BLOCKED',
+      encryptionKeyStatus: encHealth.status,
       reason: this.reason,
     };
   }
@@ -892,6 +1084,9 @@ export class BlockedPersistenceStore implements PersistenceStore {
   async consumeDailyQuota(): Promise<void> {
     this.fail();
   }
+  async consumeRateLimit(): Promise<RateLimitCheckResult> {
+    this.fail();
+  }
 }
 
 function getFirestoreDatabaseId(): string | undefined {
@@ -918,39 +1113,100 @@ export const DEFAULT_LOCAL_PERSISTENCE_PATH = path.join(
 let cachedStore: PersistenceStore | null = null;
 let cachedProbePromise: Promise<PersistenceStore> | null = null;
 
+export interface PersistenceResolutionOptions {
+  nodeEnv?: string;
+  allowLocalDiskPersistence?: boolean;
+  firebaseProjectId?: string;
+  probeFirestore?: () => Promise<Firestore>;
+  localFilePath?: string;
+}
+
+/**
+ * Pure, testable fail-closed persistence resolver:
+ * - Production (`NODE_ENV === 'production'`): NEVER falls back to EncryptedFilePersistenceStore.
+ *   Requires valid SESSION_ENCRYPTION_KEY, Firebase projectId, and verified Firestore Admin connectivity.
+ * - Development (`NODE_ENV !== 'production'`): fails closed with BlockedPersistenceStore unless
+ *   explicitly permitted via `ALLOW_LOCAL_DISK_PERSISTENCE=1` preview mode.
+ */
+export async function resolvePersistenceStoreWithOptions(
+  opts: PersistenceResolutionOptions = {}
+): Promise<PersistenceStore> {
+  const isProd = (opts.nodeEnv ?? process.env['NODE_ENV']) === 'production';
+  const cfg = getServerConfig();
+  const projectId =
+    opts.firebaseProjectId !== undefined ? opts.firebaseProjectId : cfg.firebaseProjectId;
+
+  const rawEncKey = process.env['SESSION_ENCRYPTION_KEY'];
+  const encCheck = validateSessionEncryptionKey(rawEncKey);
+  if (isProd && !encCheck.valid) {
+    return new BlockedPersistenceStore(
+      `Production persistence BLOCKED: ${encCheck.reason || 'SESSION_ENCRYPTION_KEY missing or weak.'}`
+    );
+  }
+  if (!isProd && rawEncKey && rawEncKey.trim().length > 0 && !encCheck.valid) {
+    return new BlockedPersistenceStore(
+      `Persistence BLOCKED: invalid SESSION_ENCRYPTION_KEY (${encCheck.reason}).`
+    );
+  }
+
+  if (!projectId) {
+    if (isProd) {
+      return new BlockedPersistenceStore(
+        'Production persistence BLOCKED: Firebase project configuration is missing.'
+      );
+    }
+    const allowLocal =
+      opts.allowLocalDiskPersistence ?? process.env['ALLOW_LOCAL_DISK_PERSISTENCE'] === '1';
+    if (allowLocal) {
+      return new EncryptedFilePersistenceStore(
+        opts.localFilePath || DEFAULT_LOCAL_PERSISTENCE_PATH,
+        'Preview mode using single-instance local encrypted file storage (Firebase project missing).'
+      );
+    }
+    return new BlockedPersistenceStore(
+      'Development persistence BLOCKED: Firebase project missing and ALLOW_LOCAL_DISK_PERSISTENCE is not enabled.'
+    );
+  }
+
+  try {
+    let db: Firestore;
+    if (opts.probeFirestore) {
+      db = await opts.probeFirestore();
+    } else {
+      const adminApp = getFirebaseAdminApp();
+      if (!adminApp) {
+        throw new Error('Firebase Admin app could not be initialized.');
+      }
+      const dbId = getFirestoreDatabaseId();
+      db = dbId ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
+      await db.collection('_health_probe').doc('check').get();
+    }
+    return new FirestoreAdminPersistenceStore(db);
+  } catch (err) {
+    const reason = `Firebase Admin Firestore connectivity unavailable (${err instanceof Error ? err.message : 'PERMISSION_DENIED'}).`;
+    if (isProd) {
+      return new BlockedPersistenceStore(`Production persistence BLOCKED: ${reason}`);
+    }
+    const allowLocal =
+      opts.allowLocalDiskPersistence ?? process.env['ALLOW_LOCAL_DISK_PERSISTENCE'] === '1';
+    if (allowLocal) {
+      return new EncryptedFilePersistenceStore(
+        opts.localFilePath || DEFAULT_LOCAL_PERSISTENCE_PATH,
+        reason
+      );
+    }
+    return new BlockedPersistenceStore(
+      `${reason} Set ALLOW_LOCAL_DISK_PERSISTENCE=1 only for local single-instance preview.`
+    );
+  }
+}
+
 export async function resolveRuntimePersistenceStore(): Promise<PersistenceStore> {
   if (cachedStore) return cachedStore;
   if (cachedProbePromise) return cachedProbePromise;
 
   cachedProbePromise = (async () => {
-    const cfg = getServerConfig();
-    const adminApp = getFirebaseAdminApp();
-    const dbId = getFirestoreDatabaseId();
-
-    if (adminApp && cfg.firebaseProjectId) {
-      try {
-        const db = dbId ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
-        await db.collection('_health_probe').doc('check').get();
-        cachedStore = new FirestoreAdminPersistenceStore(db);
-        return cachedStore;
-      } catch (err) {
-        const reason = `Firebase Admin Firestore IAM unavailable (${err instanceof Error ? err.message : 'PERMISSION_DENIED'}).`;
-        const requireDistributed =
-          process.env['REQUIRE_DISTRIBUTED_PERSISTENCE'] === '1' ||
-          (process.env['NODE_ENV'] === 'production' &&
-            process.env['ALLOW_LOCAL_DISK_PERSISTENCE'] !== '1');
-        cachedStore = requireDistributed
-          ? new BlockedPersistenceStore(reason)
-          : new EncryptedFilePersistenceStore(DEFAULT_LOCAL_PERSISTENCE_PATH, reason);
-        return cachedStore;
-      }
-    }
-
-    const reason = 'Firebase Admin projectId or Firestore database configuration missing.';
-    const requireDistributed = process.env['REQUIRE_DISTRIBUTED_PERSISTENCE'] === '1';
-    cachedStore = requireDistributed
-      ? new BlockedPersistenceStore(reason)
-      : new EncryptedFilePersistenceStore(DEFAULT_LOCAL_PERSISTENCE_PATH, reason);
+    cachedStore = await resolvePersistenceStoreWithOptions();
     return cachedStore;
   })();
 
@@ -960,4 +1216,5 @@ export async function resolveRuntimePersistenceStore(): Promise<PersistenceStore
 export function resetCachedPersistenceStoreForTests(): void {
   cachedStore = null;
   cachedProbePromise = null;
+  devEphemeralRandomKey = null;
 }

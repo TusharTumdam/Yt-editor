@@ -63,14 +63,18 @@ export function verifySessionToken(token: string | undefined): string | null {
   if (!/^[a-f0-9]{64}$/i.test(sessionId) || !/^[a-f0-9]{64}$/i.test(sig)) {
     return null;
   }
-  const expectedSig = crypto
-    .createHmac('sha256', getSessionSigningSecret())
-    .update(sessionId, 'utf8')
-    .digest('hex');
-  const expectedBuf = Buffer.from(expectedSig, 'utf8');
-  const actualBuf = Buffer.from(sig, 'utf8');
-  if (expectedBuf.length !== actualBuf.length) return null;
-  return crypto.timingSafeEqual(expectedBuf, actualBuf) ? sessionId : null;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSigningSecret())
+      .update(sessionId, 'utf8')
+      .digest('hex');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    const actualBuf = Buffer.from(sig, 'utf8');
+    if (expectedBuf.length !== actualBuf.length) return null;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf) ? sessionId : null;
+  } catch {
+    return null;
+  }
 }
 
 export type OAuthStateFailureReason =

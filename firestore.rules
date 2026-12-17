@@ -32,18 +32,88 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidBoundedStringList(arr, maxLen) {
-      return arr is list
-        && arr.size() <= maxLen
-        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 1000))
-        && (arr.size() < 2 || (arr[1] is string && arr[1].size() <= 1000))
-        && (arr.size() < 3 || (arr[2] is string && arr[2].size() <= 1000));
+    function isValidStrElem(arr, idx) {
+      return arr.size() <= idx || (arr[idx] is string && arr[idx].size() <= 1000);
     }
 
-    function isValidBoundedMapList(arr, maxLen) {
+    function isValidStr5(arr, offset) {
+      return isValidStrElem(arr, offset)
+        && isValidStrElem(arr, offset + 1)
+        && isValidStrElem(arr, offset + 2)
+        && isValidStrElem(arr, offset + 3)
+        && isValidStrElem(arr, offset + 4);
+    }
+
+    function isValidBoundedStringList(arr, maxLen) {
       return arr is list
+        && maxLen <= 20
         && arr.size() <= maxLen
-        && (arr.size() == 0 || (arr[0] is map && arr[0].keys().size() <= 12));
+        && isValidStr5(arr, 0)
+        && (maxLen <= 5 || isValidStr5(arr, 5))
+        && (maxLen <= 10 || isValidStr5(arr, 10))
+        && (maxLen <= 15 || isValidStr5(arr, 15));
+    }
+
+    function isValidSuggestionMap(m) {
+      return m is map
+        && m.keys().hasAll(['id', 'title', 'category', 'severity', 'timestamp', 'evidence', 'actionableFix', 'epistemicType'])
+        && m.keys().hasOnly(['id', 'title', 'category', 'severity', 'timestamp', 'evidence', 'actionableFix', 'epistemicType'])
+        && m.id is string && m.id.size() >= 1 && m.id.size() <= 128
+        && m.title is string && m.title.size() >= 1 && m.title.size() <= 200
+        && m.category is string && m.category.size() >= 1 && m.category.size() <= 32
+        && m.severity in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']
+        && m.timestamp is string && m.timestamp.size() <= 64
+        && m.evidence is string && m.evidence.size() <= 1000
+        && m.actionableFix is string && m.actionableFix.size() <= 1000
+        && m.epistemicType in ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE'];
+    }
+
+    function isValidSuggestionElem(arr, idx) {
+      return arr.size() <= idx || isValidSuggestionMap(arr[idx]);
+    }
+
+    function isValidSuggestionList(arr) {
+      return arr is list
+        && arr.size() <= 10
+        && isValidSuggestionElem(arr, 0)
+        && isValidSuggestionElem(arr, 1)
+        && isValidSuggestionElem(arr, 2)
+        && isValidSuggestionElem(arr, 3)
+        && isValidSuggestionElem(arr, 4)
+        && isValidSuggestionElem(arr, 5)
+        && isValidSuggestionElem(arr, 6)
+        && isValidSuggestionElem(arr, 7)
+        && isValidSuggestionElem(arr, 8)
+        && isValidSuggestionElem(arr, 9);
+    }
+
+    function isValidEvidenceMap(m) {
+      return m is map
+        && m.keys().hasAll(['timestamp', 'observation', 'category'])
+        && m.keys().hasOnly(['timestamp', 'observation', 'category', 'severity'])
+        && m.timestamp is string && m.timestamp.size() >= 1 && m.timestamp.size() <= 64
+        && m.observation is string && m.observation.size() >= 1 && m.observation.size() <= 1000
+        && m.category in ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE']
+        && (!('severity' in m) || m.severity in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']);
+    }
+
+    function isValidEvidenceElem(arr, idx) {
+      return arr.size() <= idx || isValidEvidenceMap(arr[idx]);
+    }
+
+    function isValidEvidenceList(arr) {
+      return arr is list
+        && arr.size() <= 10
+        && isValidEvidenceElem(arr, 0)
+        && isValidEvidenceElem(arr, 1)
+        && isValidEvidenceElem(arr, 2)
+        && isValidEvidenceElem(arr, 3)
+        && isValidEvidenceElem(arr, 4)
+        && isValidEvidenceElem(arr, 5)
+        && isValidEvidenceElem(arr, 6)
+        && isValidEvidenceElem(arr, 7)
+        && isValidEvidenceElem(arr, 8)
+        && isValidEvidenceElem(arr, 9);
     }
 
     function isValidAnalysisSection(sec) {
@@ -169,8 +239,8 @@ service cloud.firestore {
         && (!('hookStrength' in data) || isValidAnalysisSection(data.hookStrength))
         && (!('pacingAnalysis' in data) || isValidAnalysisSection(data.pacingAnalysis))
         && (!('subtitleAnalysis' in data) || isValidAnalysisSection(data.subtitleAnalysis))
-        && (!('improvementSuggestions' in data) || isValidBoundedMapList(data.improvementSuggestions, 20))
-        && (!('evidence' in data) || isValidBoundedMapList(data.evidence, 25))
+        && (!('improvementSuggestions' in data) || isValidSuggestionList(data.improvementSuggestions))
+        && (!('evidence' in data) || isValidEvidenceList(data.evidence))
         && (!('limitations' in data) || isValidBoundedStringList(data.limitations, 10))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;

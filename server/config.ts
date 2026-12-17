@@ -45,13 +45,11 @@ export function getServerConfig(): ServerConfig {
   };
 }
 
-export function getHealthStatus(persistenceHealth?: {
-  backend: string;
-  configured: boolean;
-  distributedReady: boolean;
-  status: 'READY' | 'BLOCKED';
-  reason?: string;
-}): SystemHealthStatus {
+export function getHealthStatus(
+  persistenceHealth?: NonNullable<SystemHealthStatus['integrations']['persistence']>,
+  encryptionHealth?: NonNullable<SystemHealthStatus['integrations']['encryption']>,
+  rateLimitingHealth?: NonNullable<SystemHealthStatus['integrations']['rateLimiting']>
+): SystemHealthStatus {
   const cfg = getServerConfig();
   const missingGemini: string[] = [];
   if (!cfg.geminiApiKey || cfg.geminiApiKey === 'MY_GEMINI_API_KEY') {
@@ -91,6 +89,8 @@ export function getHealthStatus(persistenceHealth?: {
         ...(cfg.firebaseProjectId ? { projectId: cfg.firebaseProjectId } : {}),
       },
       ...(persistenceHealth ? { persistence: persistenceHealth } : {}),
+      ...(encryptionHealth ? { encryption: encryptionHealth } : {}),
+      ...(rateLimitingHealth ? { rateLimiting: rateLimitingHealth } : {}),
     },
   };
 }

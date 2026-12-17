@@ -39,11 +39,16 @@ import {
   JobConflictError,
   PersistenceBlockedError,
   QuotaExceededError,
+  getEncryptionKeyStatus,
   resolveRuntimePersistenceStore,
   type PersistenceStore,
   type YouTubeSessionEntry,
 } from './persistence.ts';
-import { createRateLimiter } from './rateLimit.ts';
+import {
+  createPersistentRateLimiter,
+  createRateLimiter,
+  getRateLimitHealth,
+} from './rateLimit.ts';
 import {
   UPLOAD_TMP_DIR,
   cleanupExpiredUploadsOnDisk,
@@ -163,12 +168,14 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 
   const apiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
-  const uploadLimiter = createRateLimiter({
+  const uploadLimiter = createPersistentRateLimiter(getStore, {
+    prefix: 'upload',
     windowMs: 60_000,
     maxRequests: 15,
     errorMessage: 'Too many video uploads. Please wait before uploading again.',
   });
-  const aiLimiter = createRateLimiter({
+  const aiLimiter = createPersistentRateLimiter(getStore, {
+    prefix: 'ai',
     windowMs: 60_000,
     maxRequests: 12,
     errorMessage: 'AI analysis rate limit exceeded. Please wait before running another job.',
@@ -179,7 +186,15 @@ export function createApp(options: CreateAppOptions = {}) {
   // 1. Health & configuration status (explicitly public; sanitized; never exposes secrets)
   app.get('/api/health', async (_req: Request, res: Response) => {
     const store = await getStore();
-    res.json(getHealthStatus(store.getHealthInfo()));
+    const persistenceHealth = store.getHealthInfo();
+    const encRaw = getEncryptionKeyStatus();
+    const encryptionHealth = {
+      configured: encRaw.status === 'READY',
+      status: encRaw.status,
+      ...(encRaw.reason ? { reason: encRaw.reason } : {}),
+    };
+    const rateLimitingHealth = getRateLimitHealth(persistenceHealth);
+    res.json(getHealthStatus(persistenceHealth, encryptionHealth, rateLimitingHealth));
   });
 
   // 2. YouTube OAuth 2.0 Connect URL (authenticated + bound to req.user.uid)

@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import type { Firestore } from 'firebase-admin/firestore';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server/app.ts';
 import type { AuthVerifier, AuthenticatedUser } from '../server/auth.ts';
@@ -15,8 +17,16 @@ import {
 import {
   BlockedPersistenceStore,
   EncryptedFilePersistenceStore,
+  FirestoreAdminPersistenceStore,
+  PersistenceBlockedError,
   decryptSecret,
   encryptSecret,
+  getEncryptionKey,
+  getEncryptionKeyStatus,
+  parseEncryptedYouTubeSessionRecord,
+  resetCachedPersistenceStoreForTests,
+  resolvePersistenceStoreWithOptions,
+  validateSessionEncryptionKey,
 } from '../server/persistence.ts';
 import { UPLOAD_TMP_DIR } from '../server/videoProcessor.ts';
 import { parseIsoDurationToSeconds, parseYouTubeApiError } from '../server/youtubeService.ts';
@@ -138,8 +148,13 @@ describe('Production Security, Auth, Persistence, OAuth & Evidence Integrity', (
     blocks: Array<Record<string, unknown>>;
   }) => Promise<{ output_text?: string }>;
 
+  const prevSessionKey = process.env['SESSION_ENCRYPTION_KEY'];
+  const prevNodeEnv = process.env['NODE_ENV'];
+  const testRuntimeKey = crypto.randomBytes(32).toString('hex');
+
   beforeAll(async () => {
     process.env['APP_URL'] = 'http://localhost:3000';
+    process.env['SESSION_ENCRYPTION_KEY'] = testRuntimeKey;
     stateFile = path.join(os.tmpdir(), `nova-test-state-${Date.now()}.enc.json`);
     store = new EncryptedFilePersistenceStore(stateFile);
     geminiResponseFactory = async () => ({
@@ -173,9 +188,16 @@ describe('Production Security, Auth, Persistence, OAuth & Evidence Integrity', (
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.unlink(stateFile).catch(() => {});
+    if (prevSessionKey === undefined) delete process.env['SESSION_ENCRYPTION_KEY'];
+    else process.env['SESSION_ENCRYPTION_KEY'] = prevSessionKey;
+    if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
+    else process.env['NODE_ENV'] = prevNodeEnv;
   });
 
   beforeEach(() => {
+    process.env['SESSION_ENCRYPTION_KEY'] = testRuntimeKey;
+    process.env['NODE_ENV'] = 'test';
+    resetCachedPersistenceStoreForTests();
     vi.restoreAllMocks();
     geminiResponseFactory = async () => ({
       output_text: JSON.stringify(buildValidAiPayload()),
@@ -723,5 +745,262 @@ describe('Production Security, Auth, Persistence, OAuth & Evidence Integrity', (
     );
     expect(err401.statusCode).toBe(401);
     expect(parseIsoDurationToSeconds('PT1M24S')).toBe(84);
+  });
+
+  it('19. fails closed in production when SESSION_ENCRYPTION_KEY is missing or weak (no APP_URL/ENCRYPTION_KEY fallback)', async () => {
+    process.env['NODE_ENV'] = 'production';
+    delete process.env['SESSION_ENCRYPTION_KEY'];
+    process.env['ENCRYPTION_KEY'] = crypto.randomBytes(32).toString('hex');
+    process.env['APP_URL'] = 'https://prod.example.com';
+
+    try {
+      expect(getEncryptionKeyStatus().status).toBe('BLOCKED');
+      expect(() => getEncryptionKey()).toThrow(PersistenceBlockedError);
+
+      // Invalid/short/placeholder/low-entropy keys also rejected across environments
+      expect(validateSessionEncryptionKey('short').valid).toBe(false);
+      expect(validateSessionEncryptionKey('changeme_please_replace_me_1234567890').valid).toBe(false);
+      expect(validateSessionEncryptionKey('a'.repeat(64)).valid).toBe(false);
+
+      process.env['SESSION_ENCRYPTION_KEY'] = 'a'.repeat(64);
+      expect(() => getEncryptionKey()).toThrow(PersistenceBlockedError);
+
+      delete process.env['SESSION_ENCRYPTION_KEY'];
+      const prodStore = await resolvePersistenceStoreWithOptions({
+        nodeEnv: 'production',
+        firebaseProjectId: 'expanded-hallway-dl2lq',
+        allowLocalDiskPersistence: true,
+        probeFirestore: async () => ({} as Firestore),
+      });
+      expect(prodStore).toBeInstanceOf(BlockedPersistenceStore);
+      expect(prodStore.getHealthInfo().status).toBe('BLOCKED');
+    } finally {
+      delete process.env['ENCRYPTION_KEY'];
+    }
+  });
+
+  it('20. rejects plaintext legacy OAuth tokens and purges unencrypted session entries', async () => {
+    expect(() => decryptSecret('ya29.plaintext_legacy_token')).toThrow(/rejected/);
+    expect(() =>
+      parseEncryptedYouTubeSessionRecord({
+        ownerUid: 'user_a_uid',
+        accessToken: 'ya29.legacy_unencrypted',
+        expiresAt: Date.now() + 3600_000,
+        scope: 'youtube.readonly',
+        connectedAt: new Date().toISOString(),
+      })
+    ).toThrow(/Plaintext legacy OAuth token/);
+
+    // Simulate a legacy unencrypted session stored on disk; EncryptedFilePersistenceStore must reject & purge it
+    const legacySid = 'c'.repeat(64);
+    const legacyState = {
+      stagedUploads: {},
+      analysisJobs: {},
+      oauthStates: {},
+      youtubeSessions: {
+        [legacySid]: {
+          ownerUid: 'user_a_uid',
+          accessToken: 'ya29.legacy_plaintext_value',
+          expiresAt: Date.now() + 3600_000,
+          scope: 'youtube.readonly',
+          connectedAt: new Date().toISOString(),
+        },
+      },
+      reports: [],
+      quotas: {},
+      rateLimits: {},
+    };
+    const legacyFile = path.join(os.tmpdir(), `nova-legacy-${Date.now()}.enc.json`);
+    await fs.writeFile(legacyFile, encryptSecret(JSON.stringify(legacyState)), 'utf8');
+    try {
+      const legacyStore = new EncryptedFilePersistenceStore(legacyFile);
+      expect(await legacyStore.getYouTubeSession(legacySid)).toBeNull();
+    } finally {
+      await fs.unlink(legacyFile).catch(() => {});
+    }
+  });
+
+  it('21. enforces strict 4-case fail-closed persistence matrix across prod and dev preview modes', async () => {
+    // a. Production + missing Firebase project -> BlockedPersistenceStore (never local file fallback)
+    const caseA = await resolvePersistenceStoreWithOptions({
+      nodeEnv: 'production',
+      firebaseProjectId: '',
+      allowLocalDiskPersistence: true,
+    });
+    expect(caseA).toBeInstanceOf(BlockedPersistenceStore);
+    expect(caseA.getHealthInfo().backend).toBe('blocked');
+    expect(caseA.getHealthInfo().status).toBe('BLOCKED');
+
+    // b. Production + Firestore IAM permission denied -> BlockedPersistenceStore
+    const caseB = await resolvePersistenceStoreWithOptions({
+      nodeEnv: 'production',
+      firebaseProjectId: 'expanded-hallway-dl2lq',
+      allowLocalDiskPersistence: true,
+      probeFirestore: async () => {
+        throw new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.');
+      },
+    });
+    expect(caseB).toBeInstanceOf(BlockedPersistenceStore);
+    expect(caseB.getHealthInfo().status).toBe('BLOCKED');
+    expect(caseB.getHealthInfo().reason).toContain('PERMISSION_DENIED');
+
+    // c. Development + Firestore unavailable + preview flag false -> BlockedPersistenceStore
+    const caseC = await resolvePersistenceStoreWithOptions({
+      nodeEnv: 'development',
+      firebaseProjectId: 'expanded-hallway-dl2lq',
+      allowLocalDiskPersistence: false,
+      probeFirestore: async () => {
+        throw new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.');
+      },
+    });
+    expect(caseC).toBeInstanceOf(BlockedPersistenceStore);
+
+    // d. Explicitly configured single-instance preview -> EncryptedFilePersistenceStore (truthful non-distributed status)
+    const previewPath = path.join(os.tmpdir(), `nova-preview-${Date.now()}.enc.json`);
+    const caseD = await resolvePersistenceStoreWithOptions({
+      nodeEnv: 'development',
+      firebaseProjectId: 'expanded-hallway-dl2lq',
+      allowLocalDiskPersistence: true,
+      localFilePath: previewPath,
+      probeFirestore: async () => {
+        throw new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.');
+      },
+    });
+    expect(caseD).toBeInstanceOf(EncryptedFilePersistenceStore);
+    expect(caseD.getHealthInfo().backend).toBe('file-encrypted');
+    expect(caseD.getHealthInfo().distributedReady).toBe(false);
+    expect(caseD.getHealthInfo().status).toBe('BLOCKED');
+    await fs.unlink(previewPath).catch(() => {});
+  });
+
+  it('22. supports shared distributed rate limiting across multiple instances with Firestore transactions and honestly reports local limits as BLOCKED', async () => {
+    // Shared mock Firestore database backing two separate server instances
+    const rateDocs = new Map<string, { count: number; resetAt: number }>();
+    const fakeFirestore = {
+      collection: () => ({
+        doc: (id: string) => ({ id }),
+      }),
+      runTransaction: async <T>(
+        fn: (tx: {
+          get: (ref: { id: string }) => Promise<{ exists: boolean; data: () => unknown }>;
+          set: (ref: { id: string }, data: { count: number; resetAt: number }) => void;
+        }) => Promise<T>
+      ) => {
+        const tx = {
+          get: async (ref: { id: string }) => ({
+            exists: rateDocs.has(ref.id),
+            data: () => rateDocs.get(ref.id),
+          }),
+          set: (ref: { id: string }, data: { count: number; resetAt: number }) => {
+            rateDocs.set(ref.id, data);
+          },
+        };
+        return fn(tx);
+      },
+    } as unknown as Firestore;
+
+    const sharedStore = new FirestoreAdminPersistenceStore(fakeFirestore);
+    const appA = createApp({
+      authVerifier: createTestAuthVerifier(true),
+      store: sharedStore,
+      seoExecutor: async () => ({
+        output_text: JSON.stringify({
+          titleOptions: ['Title'],
+          hookScripts: ['Hook'],
+          descriptionTemplate: 'Desc',
+          tags: ['tag'],
+          regionalNotes: 'Notes',
+        }),
+      }),
+    });
+    const appB = createApp({
+      authVerifier: createTestAuthVerifier(true),
+      store: sharedStore,
+      seoExecutor: async () => ({
+        output_text: JSON.stringify({
+          titleOptions: ['Title'],
+          hookScripts: ['Hook'],
+          descriptionTemplate: 'Desc',
+          tags: ['tag'],
+          regionalNotes: 'Notes',
+        }),
+      }),
+    });
+
+    const srvA = await new Promise<ReturnType<typeof appA.listen>>((resolve) => {
+      const s = appA.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const srvB = await new Promise<ReturnType<typeof appB.listen>>((resolve) => {
+      const s = appB.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const urlA = `http://127.0.0.1:${(srvA.address() as AddressInfo).port}`;
+      const urlB = `http://127.0.0.1:${(srvB.address() as AddressInfo).port}`;
+
+      // Distributed health check reports READY
+      const distHealth = await (await fetch(`${urlA}/api/health`)).json();
+      expect(distHealth.integrations.rateLimiting.status).toBe('READY');
+      expect(distHealth.integrations.rateLimiting.distributedReady).toBe(true);
+      expect(distHealth.integrations.rateLimiting.mode).toBe('firestore-distributed');
+
+      // Exhaust shared limit (12 req/min on /api/seo/analyze) across instance A and instance B
+      for (let i = 0; i < 6; i++) {
+        const r1 = await fetch(`${urlA}/api/seo/analyze`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer token-user-a', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ topic: `topic A ${i}` }),
+        });
+        expect(r1.status).toBe(200);
+        expect(r1.headers.get('x-ratelimit-scope')).toBe('distributed');
+
+        const r2 = await fetch(`${urlB}/api/seo/analyze`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer token-user-a', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ topic: `topic B ${i}` }),
+        });
+        expect(r2.status).toBe(200);
+        expect(r2.headers.get('x-ratelimit-scope')).toBe('distributed');
+      }
+
+      // 13th request hitting instance B must be rejected across instances with 429
+      const throttled = await fetch(`${urlB}/api/seo/analyze`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer token-user-a', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: 'topic 13' }),
+      });
+      expect(throttled.status).toBe(429);
+      expect((await throttled.json()).distributed).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => srvA.close(() => resolve()));
+      await new Promise<void>((resolve) => srvB.close(() => resolve()));
+    }
+
+    // Local encrypted store must honestly report distributed rate limiting as BLOCKED
+    const localHealth = await (await fetch(`${baseUrl}/api/health`)).json();
+    expect(localHealth.integrations.rateLimiting.status).toBe('BLOCKED');
+    expect(localHealth.integrations.rateLimiting.distributedReady).toBe(false);
+    expect(localHealth.integrations.rateLimiting.mode).toBe('process-local-memory');
+
+    // BlockedPersistenceStore must fail closed with 503 BLOCKED on rate-limited routes
+    const blockedRateApp = createApp({
+      authVerifier: createTestAuthVerifier(true),
+      store: new BlockedPersistenceStore('Production Firestore unavailable'),
+    });
+    const blockedRateSrv = await new Promise<ReturnType<typeof blockedRateApp.listen>>((resolve) => {
+      const s = blockedRateApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const blockedUrl = `http://127.0.0.1:${(blockedRateSrv.address() as AddressInfo).port}`;
+      const r = await fetch(`${blockedUrl}/api/seo/analyze`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer token-user-a', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: 'blocked probe' }),
+      });
+      expect(r.status).toBe(503);
+      expect((await r.json()).status).toBe('BLOCKED');
+    } finally {
+      await new Promise<void>((resolve) => blockedRateSrv.close(() => resolve()));
+    }
   });
 });

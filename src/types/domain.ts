@@ -268,6 +268,18 @@ export interface SystemHealthStatus {
       configured: boolean;
       distributedReady: boolean;
       status: 'READY' | 'BLOCKED';
+      encryptionKeyStatus?: 'READY' | 'BLOCKED';
+      reason?: string;
+    };
+    encryption?: {
+      configured: boolean;
+      status: 'READY' | 'BLOCKED';
+      reason?: string;
+    };
+    rateLimiting?: {
+      mode: 'firestore-distributed' | 'process-local-memory' | 'blocked';
+      distributedReady: boolean;
+      status: 'READY' | 'BLOCKED';
       reason?: string;
     };
   };
