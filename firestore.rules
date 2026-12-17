@@ -35,93 +35,77 @@ service cloud.firestore {
       return exists(p) && get(p).data.ownerId == uid;
     }
 
-    function isStr1000(v) {
-      return v is string && v.size() <= 1000;
+    function isStr5_0(arr, re) {
+      return arr[0].matches(re) && arr[1].matches(re) && arr[2].matches(re) && arr[3].matches(re) && arr[4].matches(re);
     }
 
-    function isStr5_0(arr) {
-      return isStr1000(arr[0]) && isStr1000(arr[1]) && isStr1000(arr[2]) && isStr1000(arr[3]) && isStr1000(arr[4]);
+    function isStr5_5(arr, re) {
+      return arr[5].matches(re) && arr[6].matches(re) && arr[7].matches(re) && arr[8].matches(re) && arr[9].matches(re);
     }
 
-    function isStr5_5(arr) {
-      return isStr1000(arr[5]) && isStr1000(arr[6]) && isStr1000(arr[7]) && isStr1000(arr[8]) && isStr1000(arr[9]);
+    function isStr5_10(arr, re) {
+      return arr[10].matches(re) && arr[11].matches(re) && arr[12].matches(re) && arr[13].matches(re) && arr[14].matches(re);
     }
 
-    function isStr5_10(arr) {
-      return isStr1000(arr[10]) && isStr1000(arr[11]) && isStr1000(arr[12]) && isStr1000(arr[13]) && isStr1000(arr[14]);
+    function isStr5_15(arr, re) {
+      return arr[15].matches(re) && arr[16].matches(re) && arr[17].matches(re) && arr[18].matches(re) && arr[19].matches(re);
     }
 
-    function isStr5_15(arr) {
-      return isStr1000(arr[15]) && isStr1000(arr[16]) && isStr1000(arr[17]) && isStr1000(arr[18]) && isStr1000(arr[19]);
+    function isValidStrTail4(arr, n, o, re) {
+      return arr[o].matches(re)
+        && (n <= o + 1 || (arr[o + 1].matches(re)
+        && (n <= o + 2 || (arr[o + 2].matches(re)
+        && (n <= o + 3 || arr[o + 3].matches(re))))));
     }
 
-    function isValidStrTail4(arr, n, o) {
-      return isStr1000(arr[o])
-        && (n <= o + 1 || (isStr1000(arr[o + 1])
-        && (n <= o + 2 || (isStr1000(arr[o + 2])
-        && (n <= o + 3 || isStr1000(arr[o + 3]))))));
-    }
-
-    function isValidStrListMulti(arr, n) {
+    function isValidStrListMulti(arr, n, re) {
       return n < 5
-        ? isValidStrTail4(arr, n, 0)
-        : isStr5_0(arr) && (
+        ? isValidStrTail4(arr, n, 0, re)
+        : isStr5_0(arr, re) && (
             n == 5
             ? true
             : n < 10
-              ? isValidStrTail4(arr, n, 5)
-              : isStr5_5(arr) && (
+              ? isValidStrTail4(arr, n, 5, re)
+              : isStr5_5(arr, re) && (
                   n == 10
                   ? true
                   : n < 15
-                    ? isValidStrTail4(arr, n, 10)
-                    : isStr5_10(arr) && (
+                    ? isValidStrTail4(arr, n, 10, re)
+                    : isStr5_10(arr, re) && (
                         n == 15
                         ? true
                         : n < 20
-                          ? isValidStrTail4(arr, n, 15)
-                          : isStr5_15(arr)
+                          ? isValidStrTail4(arr, n, 15, re)
+                          : isStr5_15(arr, re)
                       )
                 )
           );
     }
 
-    function isStrListN(arr, n, maxLen) {
-      return n <= maxLen && (
-        n == 0 || (
+    function isValidBoundedStringList(arr, maxLen) {
+      let n = arr is list ? arr.size() : -1;
+      let re = '[\\s\\S]{0,1000}';
+      return n == 0 || (
+        n >= 1 && n <= maxLen && (
           n == 1
-            ? (arr[0] is string && arr[0].size() <= 1000)
-            : isValidStrListMulti(arr, n)
+            ? arr[0].matches(re)
+            : isValidStrListMulti(arr, n, re)
         )
       );
-    }
-
-    function isValidBoundedStringList(arr, maxLen) {
-      return arr is list && maxLen <= 20 && isStrListN(arr, arr.size(), maxLen);
-    }
-
-    function isValidSuggestionBody(m, sev, epi) {
-      let id = m.id;
-      let ti = m.title;
-      let ca = m.category;
-      let ts = m.timestamp;
-      let ev = m.evidence;
-      let af = m.actionableFix;
-      return id is string && id != '' && id.size() <= 128
-        && ti is string && ti != '' && ti.size() <= 200
-        && ca is string && ca != '' && ca.size() <= 32
-        && m.severity in sev
-        && ts is string && ts.size() <= 64
-        && ev is string && ev.size() <= 1000
-        && af is string && af.size() <= 1000
-        && m.epistemicType in epi;
     }
 
     function isValidSuggestionMap(m, req, sev, epi) {
       return m is map
         && m.size() == 8
         && m.keys().hasAll(req)
-        && isValidSuggestionBody(m, sev, epi);
+        && m.id.matches('[\\s\\S]{1,128}')
+        && m.title.matches('[\\s\\S]{1,200}')
+        && m.category.matches('[\\s\\S]{1,32}')
+        && m.severity in sev
+        && m.timestamp.matches('[\\s\\S]{0,64}')
+        && m.evidence.matches('[\\s\\S]{0,1000}')
+        && m.actionableFix.matches('[\\s\\S]{0,1000}')
+        && m.epistemicType in epi;
     }
 
     function isValidSug5(arr, o, req, sev, epi) {
@@ -160,20 +144,15 @@ service cloud.firestore {
       return arr is list && isValidSugListChecked(arr, arr.size(), req, sev, epi);
     }
 
-    function isValidEvidenceBody(m, req, allowed, sev, epi) {
-      let k = m.keys();
-      let ts = m.timestamp;
-      let ob = m.observation;
-      return k.hasAll(req)
+    function isValidEvidenceMap(m, req, allowed, sev, epi) {
+      let k = m is map ? m.keys() : [];
+      return m is map
+        && k.hasAll(req)
         && k.hasOnly(allowed)
-        && ts is string && ts != '' && ts.size() <= 64
-        && ob is string && ob != '' && ob.size() <= 1000
+        && m.timestamp.matches('[\\s\\S]{1,64}')
+        && m.observation.matches('[\\s\\S]{1,1000}')
         && m.category in epi
         && (!('severity' in k) || m.severity in sev);
-    }
-
-    function isValidEvidenceMap(m, req, allowed, sev, epi) {
-      return m is map && isValidEvidenceBody(m, req, allowed, sev, epi);
     }
 
     function isValidEv5(arr, o, req, allowed, sev, epi) {
@@ -213,11 +192,12 @@ service cloud.firestore {
       return arr is list && isValidEvListChecked(arr, arr.size(), req, allowed, sev, epi);
     }
 
-    function isValidSectionBody(sec, req, allowed, epi) {
-      let k = sec.keys();
+    function isValidAnalysisSection(sec, req, allowed, epi) {
+      let k = sec is map ? sec.keys() : [];
       let sc = sec.score;
       let sm = sec.summary;
-      return k.hasAll(req)
+      return sec is map
+        && k.hasAll(req)
         && k.hasOnly(allowed)
         && (sc == null || (sc is number && sc >= 0 && sc <= 100))
         && sm is string && sm != '' && sm.size() <= 2000
@@ -230,27 +210,19 @@ service cloud.firestore {
         ));
     }
 
-    function isValidAnalysisSection(sec, req, allowed, epi) {
-      return sec is map && isValidSectionBody(sec, req, allowed, epi);
-    }
-
-    function isValidVideoMetadataBody(meta) {
-      let k = meta.keys();
-      let t = meta.title;
+    function isValidVideoMetadataMap(meta) {
+      let k = meta is map ? meta.keys() : [];
       let d = meta.duration_seconds;
-      return k.hasAll(['title', 'duration_seconds', 'format', 'language', 'processing_mode'])
+      return meta is map
+        && k.hasAll(['title', 'duration_seconds', 'format', 'language', 'processing_mode'])
         && k.hasOnly(['title', 'duration_seconds', 'format', 'language', 'sha256', 'measured_resolution', 'processing_mode'])
-        && t is string && t != '' && t.size() <= 200
+        && meta.title.matches('[\\s\\S]{1,200}')
         && d is number && d >= 0 && d <= 604800
         && meta.format in ['shorts', 'long']
         && meta.language in ['en', 'hi', 'hinglish']
-        && (!('sha256' in k) || (meta.sha256 is string && meta.sha256.size() <= 64))
-        && (!('measured_resolution' in k) || (meta.measured_resolution is string && meta.measured_resolution.size() <= 64))
+        && (!('sha256' in k) || meta.sha256.matches('[\\s\\S]{0,64}'))
+        && (!('measured_resolution' in k) || meta.measured_resolution.matches('[\\s\\S]{0,64}'))
         && meta.processing_mode in ['FULL_VIDEO_GEMINI', 'SAMPLED_FRAMES_FALLBACK', 'METADATA_ONLY'];
-    }
-
-    function isValidVideoMetadataMap(meta) {
-      return meta is map && isValidVideoMetadataBody(meta);
     }
 
     function hasImmutableOwnershipAndTimestamps(inc, ex, now) {
