@@ -9,28 +9,40 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Java 21 for Firebase Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
 
-      - name: Install dependencies
+      - name: Install dependencies cleanly (npm ci)
         run: npm ci
 
-      - name: TypeScript typecheck
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools
+
+      - name: TypeScript check
         run: npm run lint
 
       - name: Lint Firestore security rules
         run: npm run lint:rules
 
-      - name: Run unit, security & regression tests
-        run: npm test
+      - name: Run unit, security & persistence regression tests
+        run: npm run test:unit
+
+      - name: Run live Firestore Emulator security rules suite
+        run: firebase emulators:exec --only firestore --project demo-yt-editor "npm run test:rules"
 
       - name: Production Vite build
         run: npm run build

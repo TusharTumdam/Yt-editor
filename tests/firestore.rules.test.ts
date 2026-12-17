@@ -1,251 +1,646 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import {
+  assertFails,
+  assertSucceeds,
+  initializeTestEnvironment,
+  type RulesTestEnvironment,
+} from '@firebase/rules-unit-testing';
+import firebase from 'firebase/compat/app';
+import 'firebase/compat/firestore';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-const VALID_SUGGESTION = {
-  id: 'sug_1',
-  title: 'Tighten hook',
-  category: 'HOOK',
-  severity: 'HIGH',
-  timestamp: '00:01',
-  evidence: 'Slow intro fade',
-  actionableFix: 'Cut straight to payoff',
-  epistemicType: 'AI_QUALITATIVE_JUDGMENT',
-};
+const PROJECT_ID = process.env['GCLOUD_PROJECT'] || 'demo-yt-editor';
+const REQUIRED_COLLECTIONS = [
+  'users',
+  'channels',
+  'videos',
+  'video_analyses',
+  'channel_audits',
+  'video_comparisons',
+  'improvement_history',
+  'actual_performance',
+  'reports',
+  'settings',
+] as const;
 
-const VALID_EVIDENCE = {
-  timestamp: '00:01',
-  observation: 'Opening shot lacks subject motion',
-  category: 'DIRECTLY_MEASURED',
-};
+const ts = () => firebase.firestore.FieldValue.serverTimestamp();
 
-/**
- * Direct deterministic reference evaluator mirroring the exact CEL predicates compiled in firestore.rules
- * so negative cases at indexes 3, 4, and max index are verified even when Java/Firestore Emulator is unavailable.
- */
-function evalIsValidStrElem(arr: unknown[], idx: number): boolean {
-  return arr.length <= idx || (typeof arr[idx] === 'string' && (arr[idx] as string).length <= 1000);
-}
-
-function evalIsValidStr5(arr: unknown[], offset: number): boolean {
-  return (
-    evalIsValidStrElem(arr, offset) &&
-    evalIsValidStrElem(arr, offset + 1) &&
-    evalIsValidStrElem(arr, offset + 2) &&
-    evalIsValidStrElem(arr, offset + 3) &&
-    evalIsValidStrElem(arr, offset + 4)
-  );
-}
-
-function evalIsValidBoundedStringList(arr: unknown, maxLen: number): boolean {
-  return (
-    Array.isArray(arr) &&
-    maxLen <= 20 &&
-    arr.length <= maxLen &&
-    evalIsValidStr5(arr, 0) &&
-    (maxLen <= 5 || evalIsValidStr5(arr, 5)) &&
-    (maxLen <= 10 || evalIsValidStr5(arr, 10)) &&
-    (maxLen <= 15 || evalIsValidStr5(arr, 15))
-  );
-}
-
-function evalIsValidSuggestionMap(m: unknown): boolean {
-  if (!m || typeof m !== 'object' || Array.isArray(m)) return false;
-  const obj = m as Record<string, unknown>;
-  const req = ['id', 'title', 'category', 'severity', 'timestamp', 'evidence', 'actionableFix', 'epistemicType'];
-  const keys = Object.keys(obj);
-  if (!req.every((k) => k in obj) || !keys.every((k) => req.includes(k))) return false;
-  return (
-    typeof obj['id'] === 'string' &&
-    obj['id'].length >= 1 &&
-    obj['id'].length <= 128 &&
-    typeof obj['title'] === 'string' &&
-    obj['title'].length >= 1 &&
-    obj['title'].length <= 200 &&
-    typeof obj['category'] === 'string' &&
-    obj['category'].length >= 1 &&
-    obj['category'].length <= 32 &&
-    ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].includes(String(obj['severity'])) &&
-    typeof obj['timestamp'] === 'string' &&
-    obj['timestamp'].length <= 64 &&
-    typeof obj['evidence'] === 'string' &&
-    obj['evidence'].length <= 1000 &&
-    typeof obj['actionableFix'] === 'string' &&
-    obj['actionableFix'].length <= 1000 &&
-    ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE'].includes(
-      String(obj['epistemicType'])
-    )
-  );
-}
-
-function evalIsValidSuggestionList(arr: unknown): boolean {
-  if (!Array.isArray(arr) || arr.length > 10) return false;
-  for (let i = 0; i < 10; i++) {
-    if (!(arr.length <= i || evalIsValidSuggestionMap(arr[i]))) return false;
-  }
-  return true;
-}
-
-function evalIsValidEvidenceMap(m: unknown): boolean {
-  if (!m || typeof m !== 'object' || Array.isArray(m)) return false;
-  const obj = m as Record<string, unknown>;
-  const req = ['timestamp', 'observation', 'category'];
-  const allowed = ['timestamp', 'observation', 'category', 'severity'];
-  const keys = Object.keys(obj);
-  if (!req.every((k) => k in obj) || !keys.every((k) => allowed.includes(k))) return false;
-  return (
-    typeof obj['timestamp'] === 'string' &&
-    obj['timestamp'].length >= 1 &&
-    obj['timestamp'].length <= 64 &&
-    typeof obj['observation'] === 'string' &&
-    obj['observation'].length >= 1 &&
-    obj['observation'].length <= 1000 &&
-    ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE'].includes(
-      String(obj['category'])
-    ) &&
-    (!('severity' in obj) || ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].includes(String(obj['severity'])))
-  );
-}
-
-function evalIsValidEvidenceList(arr: unknown): boolean {
-  if (!Array.isArray(arr) || arr.length > 10) return false;
-  for (let i = 0; i < 10; i++) {
-    if (!(arr.length <= i || evalIsValidEvidenceMap(arr[i]))) return false;
-  }
-  return true;
-}
-
-describe('Firestore Security Rules & Blueprint Integrity', () => {
-  const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
-  const blueprint = JSON.parse(
-    fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
-  ) as {
-    entities: Record<string, unknown>;
-    firestore: Record<string, unknown>;
+function makeSection(score = 84, overrides: Record<string, unknown> = {}) {
+  return {
+    score,
+    summary: 'Grounded observation from multimodal playback.',
+    findings: ['00:01 - Opening subject framing check'],
+    toReach100: score < 100 ? ['00:02 - Tighten transition cut'] : [],
+    epistemicType: 'AI_QUALITATIVE_JUDGMENT',
+    ...overrides,
   };
+}
 
-  const requiredCollections = [
-    'users',
-    'channels',
-    'videos',
-    'video_analyses',
-    'channel_audits',
-    'video_comparisons',
-    'improvement_history',
-    'actual_performance',
-    'reports',
-    'settings',
-  ];
+function makeSuggestion(index = 0, overrides: Record<string, unknown> = {}) {
+  return {
+    id: `sug_${index}`,
+    title: `Improve pacing at segment ${index}`,
+    category: 'PACING',
+    severity: 'HIGH',
+    timestamp: `00:0${index % 9}`,
+    evidence: 'Observed pause before topic shift.',
+    actionableFix: 'Trim 1.2s dead air before transition.',
+    epistemicType: 'AI_QUALITATIVE_JUDGMENT',
+    ...overrides,
+  };
+}
 
-  it('defines all 10 required collections in both firebase-blueprint.json and firestore.rules', () => {
-    const blueprintPaths = Object.keys(blueprint.firestore);
-    for (const col of requiredCollections) {
-      expect(blueprintPaths.some((p) => p.startsWith(`/${col}/`))).toBe(true);
-      expect(rulesText).toContain(`match /${col}/`);
+function makeEvidence(index = 0, overrides: Record<string, unknown> = {}) {
+  return {
+    timestamp: `00:0${index % 9}`,
+    observation: `Observed visual cut ${index}`,
+    category: 'DIRECTLY_MEASURED',
+    ...overrides,
+  };
+}
+
+function makeVideoAnalysisDoc(
+  ownerId: string,
+  id = 'ana_1',
+  videoId = 'vid_1',
+  overrides: Record<string, unknown> = {}
+) {
+  return {
+    id,
+    ownerId,
+    videoId,
+    version: 1,
+    status: 'ANALYZED',
+    modelUsed: 'gemini-4-hydrogen',
+    processingMode: 'FULL_VIDEO_GEMINI',
+    overallScore: 84,
+    confidence: 'HIGH',
+    summary: 'Multimodal analysis grounded in full video playback.',
+    videoMetadata: {
+      title: 'Moto G85 Camera Test',
+      duration_seconds: 42,
+      format: 'shorts',
+      language: 'en',
+      processing_mode: 'FULL_VIDEO_GEMINI',
+    },
+    sceneAnalysis: makeSection(85),
+    dialogueAnalysis: makeSection(82),
+    audioAnalysis: makeSection(80),
+    visualQuality: makeSection(88),
+    editingQuality: makeSection(83),
+    storytellingQuality: makeSection(84),
+    hookStrength: makeSection(81),
+    pacingAnalysis: makeSection(85),
+    subtitleAnalysis: makeSection(86),
+    improvementSuggestions: [makeSuggestion(0)],
+    evidence: [makeEvidence(0)],
+    limitations: [],
+    createdAt: ts(),
+    updatedAt: ts(),
+    ...overrides,
+  };
+}
+
+function makeReportDoc(
+  ownerId: string,
+  id = 'rep_1',
+  videoId = 'vid_1',
+  analysisId = 'ana_1',
+  overrides: Record<string, unknown> = {}
+) {
+  return {
+    id,
+    ownerId,
+    videoId,
+    analysisId,
+    videoTitle: 'Moto G85 Camera Test',
+    overallScore: 84,
+    strengths: ['Strong first frame'],
+    weaknesses: ['Mid-roll pacing dip'],
+    timestampedIssues: ['00:12 - Audio level drop'],
+    priorityImprovements: ['Tighten 00:10-00:14 cut'],
+    dataLimitations: [],
+    recommendedNextSteps: ['Export revised cut'],
+    createdAt: ts(),
+    updatedAt: ts(),
+    ...overrides,
+  };
+}
+
+describe('Live Firestore Emulator Security Rules (@firebase/rules-unit-testing)', () => {
+  let testEnv: RulesTestEnvironment;
+
+  beforeAll(async () => {
+    const rawHost = process.env['FIRESTORE_EMULATOR_HOST'] || '127.0.0.1:8080';
+    const [host, portStr] = rawHost.split(':');
+    const port = Number(portStr) || 8080;
+    const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+    testEnv = await initializeTestEnvironment({
+      projectId: PROJECT_ID,
+      firestore: {
+        rules,
+        host,
+        port,
+      },
+    });
+  });
+
+  beforeEach(async () => {
+    await testEnv.clearFirestore();
+  });
+
+  afterAll(async () => {
+    if (testEnv) {
+      await testEnv.cleanup();
     }
   });
 
-  it('enforces global default-deny catch-all and email_verified verification', () => {
-    expect(rulesText).toContain('match /{document=**} {\n      allow read, write: if false;\n    }');
-    expect(rulesText).toContain('request.auth.token.email_verified == true');
+  async function seedUserAFixtures() {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      const fixedTs = firebase.firestore.Timestamp.now();
+
+      await db.collection('users').doc('user_a').set({
+        id: 'user_a',
+        ownerId: 'user_a',
+        displayName: 'Creator A',
+        email: 'a@example.com',
+        preferredLanguage: 'en',
+        targetRegion: 'US',
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('channels').doc('ch_a').set({
+        id: 'ch_a',
+        ownerId: 'user_a',
+        youtubeChannelId: 'UC_test_channel_a',
+        title: 'Channel A',
+        subscriberCount: 1200,
+        videoCount: 14,
+        viewCount: 45000,
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('videos').doc('vid_a').set({
+        id: 'vid_a',
+        ownerId: 'user_a',
+        channelId: 'ch_a',
+        source: 'youtube',
+        youtubeVideoId: 'Kasgea8tgnA',
+        title: 'Sample Creator Video',
+        durationSeconds: 42,
+        format: 'shorts',
+        language: 'en',
+        uploadStatus: 'ANALYZED',
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('video_analyses').doc('ana_a').set({
+        ...makeVideoAnalysisDoc('user_a', 'ana_a', 'vid_a'),
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('channel_audits').doc('aud_a').set({
+        id: 'aud_a',
+        ownerId: 'user_a',
+        channelId: 'ch_a',
+        status: 'COMPLETED',
+        summary: 'Audit complete.',
+        recommendations: ['Upload 3 shorts/week'],
+        limitations: [],
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('video_comparisons').doc('cmp_a').set({
+        id: 'cmp_a',
+        ownerId: 'user_a',
+        targetVideoId: 'vid_a',
+        baselineVideoId: 'vid_a',
+        comparisonType: 'version_diff',
+        summary: 'Hook improved by 12 points.',
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('improvement_history').doc('imp_a').set({
+        id: 'imp_a',
+        ownerId: 'user_a',
+        videoId: 'vid_a',
+        analysisId: 'ana_a',
+        version: 1,
+        actionTitle: 'Trim intro silence',
+        category: 'HOOK',
+        status: 'OPEN',
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('actual_performance').doc('perf_a').set({
+        id: 'perf_a',
+        ownerId: 'user_a',
+        videoId: 'vid_a',
+        youtubeVideoId: 'Kasgea8tgnA',
+        snapshotDate: '2026-12-17',
+        views: 1500,
+        dataAvailability: 'MEASURED',
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('reports').doc('rep_a').set({
+        ...makeReportDoc('user_a', 'rep_a', 'vid_a', 'ana_a'),
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+
+      await db.collection('settings').doc('user_a').set({
+        id: 'user_a',
+        ownerId: 'user_a',
+        preferredLanguage: 'en',
+        targetAudience: 'IN',
+        defaultFormat: 'auto',
+        allowExternalVideoProcessing: true,
+        createdAt: fixedTs,
+        updatedAt: fixedTs,
+      });
+    });
+  }
+
+  it('denies unauthenticated read, list, write, and delete across every required collection and enforces default-deny on unknown collections', async () => {
+    await seedUserAFixtures();
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+    const docIds: Record<string, string> = {
+      users: 'user_a',
+      channels: 'ch_a',
+      videos: 'vid_a',
+      video_analyses: 'ana_a',
+      channel_audits: 'aud_a',
+      video_comparisons: 'cmp_a',
+      improvement_history: 'imp_a',
+      actual_performance: 'perf_a',
+      reports: 'rep_a',
+      settings: 'user_a',
+    };
+
+    for (const col of REQUIRED_COLLECTIONS) {
+      const id = docIds[col];
+      await assertFails(unauthDb.collection(col).doc(id).get());
+      await assertFails(unauthDb.collection(col).get());
+      await assertFails(unauthDb.collection(col).doc('new_doc').set({ id: 'new_doc' }));
+      await assertFails(unauthDb.collection(col).doc(id).delete());
+    }
+
+    // Default-deny catch-all rule on unlisted collections
+    await assertFails(unauthDb.collection('admin_secrets').doc('s1').get());
+    await assertFails(unauthDb.collection('admin_secrets').doc('s1').set({ token: 'x' }));
+
+    const verifiedDb = testEnv
+      .authenticatedContext('user_a', { email: 'a@example.com', email_verified: true })
+      .firestore();
+    await assertFails(verifiedDb.collection('admin_secrets').doc('s1').get());
+    await assertFails(verifiedDb.collection('admin_secrets').doc('s1').set({ token: 'x' }));
+    await assertFails(verifiedDb.collection('users').get()); // explicit allow list: if false
   });
 
-  it('blocks PII user enumeration and enforces path ID + timestamp integrity', () => {
-    expect(rulesText).toMatch(/match \/users\/\{userId\}[\s\S]*allow list: if false;/);
-    expect(rulesText).toContain('function isValidId(id)');
-    expect(rulesText).toContain('incoming().createdAt == request.time');
-    expect(rulesText).toContain('incoming().updatedAt == request.time');
-    expect(rulesText).toContain("existing().status != 'ANALYZED'");
-    expect(rulesText).toContain("existing().status != 'COMPLETED'");
-    expect(rulesText).toContain(
-      'isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid)'
+  it('denies unverified authenticated users (email_verified: false) on reads and writes', async () => {
+    await seedUserAFixtures();
+    const unverifiedDb = testEnv
+      .authenticatedContext('user_unverified', { email: 'u@example.com', email_verified: false })
+      .firestore();
+
+    await assertFails(
+      unverifiedDb.collection('users').doc('user_unverified').set({
+        id: 'user_unverified',
+        ownerId: 'user_unverified',
+        displayName: 'Unverified',
+        preferredLanguage: 'en',
+        targetRegion: 'US',
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+    await assertFails(
+      unverifiedDb.collection('videos').doc('vid_u').set({
+        id: 'vid_u',
+        ownerId: 'user_unverified',
+        source: 'upload',
+        title: 'Blocked',
+        durationSeconds: 20,
+        format: 'shorts',
+        language: 'en',
+        uploadStatus: 'UPLOADED',
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+    await assertFails(unverifiedDb.collection('videos').doc('vid_a').get());
+  });
+
+  it('allows verified users to create, read, query, update, and delete their own valid documents across collections', async () => {
+    const dbA = testEnv
+      .authenticatedContext('user_a', { email: 'a@example.com', email_verified: true })
+      .firestore();
+
+    await assertSucceeds(
+      dbA.collection('users').doc('user_a').set({
+        id: 'user_a',
+        ownerId: 'user_a',
+        displayName: 'Creator A',
+        email: 'a@example.com',
+        preferredLanguage: 'hinglish',
+        targetRegion: 'BOTH',
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+    await assertSucceeds(dbA.collection('users').doc('user_a').get());
+
+    await assertSucceeds(
+      dbA.collection('channels').doc('ch_a').set({
+        id: 'ch_a',
+        ownerId: 'user_a',
+        youtubeChannelId: 'UC_a_1',
+        title: 'Tech Studio',
+        subscriberCount: 5000,
+        videoCount: 40,
+        viewCount: 250000,
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+
+    await assertSucceeds(
+      dbA.collection('videos').doc('vid_a').set({
+        id: 'vid_a',
+        ownerId: 'user_a',
+        channelId: 'ch_a',
+        source: 'youtube',
+        youtubeVideoId: 'Kasgea8tgnA',
+        title: 'Draft Hook Test',
+        durationSeconds: 58,
+        format: 'shorts',
+        language: 'hinglish',
+        uploadStatus: 'UPLOADED',
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+    await assertSucceeds(
+      dbA.collection('videos').where('ownerId', '==', 'user_a').get()
+    );
+
+    await assertSucceeds(
+      dbA.collection('videos').doc('vid_a').update({
+        title: 'Draft Hook Test v2',
+        uploadStatus: 'ANALYZED',
+        updatedAt: ts(),
+      })
+    );
+
+    await assertSucceeds(
+      dbA
+        .collection('video_analyses')
+        .doc('ana_a')
+        .set(makeVideoAnalysisDoc('user_a', 'ana_a', 'vid_a'))
+    );
+    // ANALYZED analysis cannot be mutated after completion
+    await assertFails(
+      dbA.collection('video_analyses').doc('ana_a').update({
+        summary: 'Tamper attempt',
+        updatedAt: ts(),
+      })
+    );
+
+    await assertSucceeds(
+      dbA.collection('reports').doc('rep_a').set(makeReportDoc('user_a', 'rep_a', 'vid_a', 'ana_a'))
+    );
+    await assertSucceeds(dbA.collection('reports').doc('rep_a').get());
+    await assertSucceeds(dbA.collection('reports').doc('rep_a').delete());
+  });
+
+  it('denies cross-user read, list, create, update, delete, and foreign reference spoofing', async () => {
+    await seedUserAFixtures();
+    const dbB = testEnv
+      .authenticatedContext('user_b', { email: 'b@example.com', email_verified: true })
+      .firestore();
+
+    // Read / update / delete owned by user_a
+    await assertFails(dbB.collection('users').doc('user_a').get());
+    await assertFails(dbB.collection('videos').doc('vid_a').get());
+    await assertFails(dbB.collection('video_analyses').doc('ana_a').get());
+    await assertFails(dbB.collection('reports').doc('rep_a').get());
+    await assertFails(
+      dbB.collection('videos').where('ownerId', '==', 'user_a').get()
+    );
+    await assertFails(
+      dbB.collection('videos').doc('vid_a').update({ title: 'Hijacked', updatedAt: ts() })
+    );
+    await assertFails(dbB.collection('videos').doc('vid_a').delete());
+
+    // Cannot create with spoofed ownerId
+    await assertFails(
+      dbB.collection('reports').doc('rep_spoof').set(makeReportDoc('user_a', 'rep_spoof', 'vid_a', 'ana_a'))
+    );
+
+    // Cannot link user_b's report or analysis to user_a's video
+    await assertFails(
+      dbB
+        .collection('video_analyses')
+        .doc('ana_foreign_vid')
+        .set(makeVideoAnalysisDoc('user_b', 'ana_foreign_vid', 'vid_a'))
+    );
+    await assertFails(
+      dbB.collection('reports').doc('rep_foreign').set(makeReportDoc('user_b', 'rep_foreign', 'vid_a', 'ana_a'))
     );
   });
 
-  it('validates EVERY element up to maxLen in firestore.rules (no 0..2 blind spots)', () => {
-    expect(rulesText).toContain('function isValidStrElem(arr, idx)');
-    expect(rulesText).toContain('function isValidStr5(arr, offset)');
-    expect(rulesText).toContain('isValidStr5(arr, 15)');
+  it('validates EVERY element in bounded lists and rejects invalid elements at indexes 3, 4, and the final index', async () => {
+    await seedUserAFixtures();
+    const dbA = testEnv
+      .authenticatedContext('user_a', { email: 'a@example.com', email_verified: true })
+      .firestore();
 
-    expect(rulesText).toContain('function isValidSuggestionMap(m)');
-    expect(rulesText).toContain('function isValidSuggestionList(arr)');
-    for (let i = 0; i < 10; i++) {
-      expect(rulesText).toContain(`isValidSuggestionElem(arr, ${i})`);
-      expect(rulesText).toContain(`isValidEvidenceElem(arr, ${i})`);
+    // 1. Bounded string list (reports.strengths: maxLen = 15, final index = 14)
+    const valid15Strings = Array.from({ length: 15 }, (_, idx) => `Strength item ${idx}`);
+    await assertSucceeds(
+      dbA
+        .collection('reports')
+        .doc('rep_list_ok')
+        .set(makeReportDoc('user_a', 'rep_list_ok', 'vid_a', 'ana_a', { strengths: valid15Strings }))
+    );
+
+    for (const badIdx of [3, 4, 14]) {
+      const badType = [...valid15Strings] as unknown[];
+      badType[badIdx] = 99999;
+      await assertFails(
+        dbA
+          .collection('reports')
+          .doc(`rep_bad_type_${badIdx}`)
+          .set(makeReportDoc('user_a', `rep_bad_type_${badIdx}`, 'vid_a', 'ana_a', { strengths: badType }))
+      );
+
+      const oversizedItem = [...valid15Strings];
+      oversizedItem[badIdx] = 'x'.repeat(1001);
+      await assertFails(
+        dbA
+          .collection('reports')
+          .doc(`rep_oversize_${badIdx}`)
+          .set(makeReportDoc('user_a', `rep_oversize_${badIdx}`, 'vid_a', 'ana_a', { strengths: oversizedItem }))
+      );
     }
-    expect(rulesText).not.toContain('function isValidBoundedMapList');
-  });
 
-  it('rejects invalid list elements at indexes 3, 4, and the final index in negative boundary tests', () => {
-    // 1. Bounded string lists (maxLen = 10, 15, 20): invalid types and oversized strings at indexes 3, 4, and final index
-    for (const maxLen of [10, 15, 20]) {
-      const valid = Array.from({ length: maxLen }, (_, idx) => `item_${idx}`);
-      expect(evalIsValidBoundedStringList(valid, maxLen)).toBe(true);
+    // Exceeding maxLen = 15 fails
+    await assertFails(
+      dbA
+        .collection('reports')
+        .doc('rep_over_cap')
+        .set(
+          makeReportDoc('user_a', 'rep_over_cap', 'vid_a', 'ana_a', {
+            strengths: [...valid15Strings, 'extra_16th'],
+          })
+        )
+    );
 
-      for (const badIdx of [3, 4, maxLen - 1]) {
-        const badType = [...valid] as unknown[];
-        badType[badIdx] = 12345;
-        expect(evalIsValidBoundedStringList(badType, maxLen)).toBe(false);
-
-        const oversized = [...valid];
-        oversized[badIdx] = 'x'.repeat(1001);
-        expect(evalIsValidBoundedStringList(oversized, maxLen)).toBe(false);
-      }
-      expect(evalIsValidBoundedStringList([...valid, 'extra'], maxLen)).toBe(false);
+    // 2. Bounded string list up to maxLen = 20 (sceneAnalysis.findings: final index = 19)
+    const valid20Findings = Array.from({ length: 20 }, (_, idx) => `Finding ${idx}`);
+    await assertSucceeds(
+      dbA.collection('video_analyses').doc('ana_20_ok').set(
+        makeVideoAnalysisDoc('user_a', 'ana_20_ok', 'vid_a', {
+          sceneAnalysis: makeSection(85, { findings: valid20Findings }),
+        })
+      )
+    );
+    for (const badIdx of [3, 4, 19]) {
+      const badFindings = [...valid20Findings] as unknown[];
+      badFindings[badIdx] = { unexpected: 'object' };
+      await assertFails(
+        dbA.collection('video_analyses').doc(`ana_20_bad_${badIdx}`).set(
+          makeVideoAnalysisDoc('user_a', `ana_20_bad_${badIdx}`, 'vid_a', {
+            sceneAnalysis: makeSection(85, { findings: badFindings }),
+          })
+        )
+      );
     }
 
-    // 2. Suggestion map lists (maxLen = 10): disallowed keys, bad severity, oversized text at indexes 3, 4, and 9
-    const validSugs = Array.from({ length: 10 }, () => ({ ...VALID_SUGGESTION }));
-    expect(evalIsValidSuggestionList(validSugs)).toBe(true);
+    // 3. Bounded map lists (improvementSuggestions & evidence: maxLen = 10, final index = 9)
+    const valid10Suggestions = Array.from({ length: 10 }, (_, idx) => makeSuggestion(idx));
+    const valid10Evidence = Array.from({ length: 10 }, (_, idx) => makeEvidence(idx));
+    await assertSucceeds(
+      dbA.collection('video_analyses').doc('ana_maps_ok').set(
+        makeVideoAnalysisDoc('user_a', 'ana_maps_ok', 'vid_a', {
+          improvementSuggestions: valid10Suggestions,
+          evidence: valid10Evidence,
+        })
+      )
+    );
+
     for (const badIdx of [3, 4, 9]) {
-      const extraKey = validSugs.map((s) => ({ ...s })) as Array<Record<string, unknown>>;
-      extraKey[badIdx] = { ...VALID_SUGGESTION, injectedAdminFlag: true };
-      expect(evalIsValidSuggestionList(extraKey)).toBe(false);
+      // Unexpected extra key on suggestion map at badIdx
+      const extraKeySugs = valid10Suggestions.map((s) => ({ ...s })) as Array<Record<string, unknown>>;
+      extraKeySugs[badIdx] = makeSuggestion(badIdx, { unexpectedKey: 'evil' });
+      await assertFails(
+        dbA.collection('video_analyses').doc(`ana_sug_extra_${badIdx}`).set(
+          makeVideoAnalysisDoc('user_a', `ana_sug_extra_${badIdx}`, 'vid_a', {
+            improvementSuggestions: extraKeySugs,
+          })
+        )
+      );
 
-      const badType = validSugs.map((s) => ({ ...s })) as Array<Record<string, unknown>>;
-      badType[badIdx] = { ...VALID_SUGGESTION, severity: 'BOGUS' };
-      expect(evalIsValidSuggestionList(badType)).toBe(false);
+      // Invalid enum on suggestion map at badIdx
+      const badEnumSugs = valid10Suggestions.map((s) => ({ ...s })) as Array<Record<string, unknown>>;
+      badEnumSugs[badIdx] = makeSuggestion(badIdx, { severity: 'BOGUS_LEVEL' });
+      await assertFails(
+        dbA.collection('video_analyses').doc(`ana_sug_enum_${badIdx}`).set(
+          makeVideoAnalysisDoc('user_a', `ana_sug_enum_${badIdx}`, 'vid_a', {
+            improvementSuggestions: badEnumSugs,
+          })
+        )
+      );
 
-      const oversized = validSugs.map((s) => ({ ...s })) as Array<Record<string, unknown>>;
-      oversized[badIdx] = { ...VALID_SUGGESTION, actionableFix: 'z'.repeat(1001) };
-      expect(evalIsValidSuggestionList(oversized)).toBe(false);
+      // Oversized string + unexpected key on evidence map at badIdx
+      const badEvs = valid10Evidence.map((e) => ({ ...e })) as Array<Record<string, unknown>>;
+      badEvs[badIdx] = makeEvidence(badIdx, { observation: 'q'.repeat(1001) });
+      await assertFails(
+        dbA.collection('video_analyses').doc(`ana_ev_oversize_${badIdx}`).set(
+          makeVideoAnalysisDoc('user_a', `ana_ev_oversize_${badIdx}`, 'vid_a', {
+            evidence: badEvs,
+          })
+        )
+      );
     }
-    expect(evalIsValidSuggestionList([...validSugs, { ...VALID_SUGGESTION }])).toBe(false);
 
-    // 3. Evidence map lists (maxLen = 10): disallowed keys, invalid category, oversized observation at indexes 3, 4, and 9
-    const validEvs = Array.from({ length: 10 }, () => ({ ...VALID_EVIDENCE }));
-    expect(evalIsValidEvidenceList(validEvs)).toBe(true);
-    for (const badIdx of [3, 4, 9]) {
-      const extraKey = validEvs.map((e) => ({ ...e })) as Array<Record<string, unknown>>;
-      extraKey[badIdx] = { ...VALID_EVIDENCE, arbitraryKey: 'evil' };
-      expect(evalIsValidEvidenceList(extraKey)).toBe(false);
-
-      const oversized = validEvs.map((e) => ({ ...e })) as Array<Record<string, unknown>>;
-      oversized[badIdx] = { ...VALID_EVIDENCE, observation: 'q'.repeat(1001) };
-      expect(evalIsValidEvidenceList(oversized)).toBe(false);
-    }
-    expect(evalIsValidEvidenceList([...validEvs, { ...VALID_EVIDENCE }])).toBe(false);
+    // Exceeding maxLen = 10 on map lists fails
+    await assertFails(
+      dbA.collection('video_analyses').doc('ana_sug_11').set(
+        makeVideoAnalysisDoc('user_a', 'ana_sug_11', 'vid_a', {
+          improvementSuggestions: [...valid10Suggestions, makeSuggestion(10)],
+        })
+      )
+    );
   });
 
-  it('validates nested analysis sections, metadata maps, and cross-document ownership bindings', () => {
-    expect(rulesText).toContain('function isValidAnalysisSection(sec)');
-    expect(rulesText).toContain('function isValidVideoMetadataMap(meta)');
-    expect(rulesText).toContain(
-      'get(/databases/$(database)/documents/videos/$(incoming().baselineVideoId)).data.ownerId == request.auth.uid'
-    );
-    expect(rulesText).toContain(
-      'get(/databases/$(database)/documents/video_analyses/$(incoming().analysisId)).data.ownerId == request.auth.uid'
-    );
-    expect(rulesText).toContain(
-      'get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid'
-    );
-  });
+  it('rejects oversized top-level strings, invalid enums, and unexpected map keys', async () => {
+    await seedUserAFixtures();
+    const dbA = testEnv
+      .authenticatedContext('user_a', { email: 'a@example.com', email_verified: true })
+      .firestore();
 
-  it.skipIf(!process.env['FIRESTORE_EMULATOR_HOST'])(
-    'executes live Firestore Emulator rules suite when FIRESTORE_EMULATOR_HOST is configured',
-    async () => {
-      // Reserved exclusively for CI or environments with Java + Firebase Emulator running.
-      expect(process.env['FIRESTORE_EMULATOR_HOST']).toBeTruthy();
-    }
-  );
+    // Oversized title (> 200)
+    await assertFails(
+      dbA.collection('videos').doc('vid_long_title').set({
+        id: 'vid_long_title',
+        ownerId: 'user_a',
+        source: 'upload',
+        title: 't'.repeat(201),
+        durationSeconds: 30,
+        format: 'shorts',
+        language: 'en',
+        uploadStatus: 'UPLOADED',
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+
+    // Invalid enum (format: 'reel')
+    await assertFails(
+      dbA.collection('videos').doc('vid_bad_enum').set({
+        id: 'vid_bad_enum',
+        ownerId: 'user_a',
+        source: 'upload',
+        title: 'Valid Title',
+        durationSeconds: 30,
+        format: 'reel',
+        language: 'en',
+        uploadStatus: 'UPLOADED',
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+
+    // Unexpected top-level key
+    await assertFails(
+      dbA.collection('settings').doc('user_a_extra').set({
+        id: 'user_a_extra',
+        ownerId: 'user_a',
+        preferredLanguage: 'en',
+        targetAudience: 'US',
+        defaultFormat: 'auto',
+        allowExternalVideoProcessing: true,
+        isAdmin: true,
+        createdAt: ts(),
+        updatedAt: ts(),
+      })
+    );
+
+    // Ensure collection expectations remain explicit
+    expect(REQUIRED_COLLECTIONS).toHaveLength(10);
+  });
 });

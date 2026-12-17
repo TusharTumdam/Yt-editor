@@ -32,32 +32,36 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidStrElem(arr, idx) {
-      return arr.size() <= idx || (arr[idx] is string && arr[idx].size() <= 1000);
+    function isValidStr3(arr, o) {
+      return (arr[o] is string && arr[o].size() <= 1000)
+        && (arr.size() <= o + 1 || (arr[o + 1] is string && arr[o + 1].size() <= 1000))
+        && (arr.size() <= o + 2 || (arr[o + 2] is string && arr[o + 2].size() <= 1000));
     }
 
-    function isValidStr5(arr, offset) {
-      return isValidStrElem(arr, offset)
-        && isValidStrElem(arr, offset + 1)
-        && isValidStrElem(arr, offset + 2)
-        && isValidStrElem(arr, offset + 3)
-        && isValidStrElem(arr, offset + 4);
+    function isValidStr5(arr, o) {
+      return (arr[o] is string && arr[o].size() <= 1000)
+        && (arr.size() <= o + 1 || (arr[o + 1] is string && arr[o + 1].size() <= 1000))
+        && (arr.size() <= o + 2 || (arr[o + 2] is string && arr[o + 2].size() <= 1000))
+        && (arr.size() <= o + 3 || (arr[o + 3] is string && arr[o + 3].size() <= 1000))
+        && (arr.size() <= o + 4 || (arr[o + 4] is string && arr[o + 4].size() <= 1000));
     }
 
     function isValidBoundedStringList(arr, maxLen) {
       return arr is list
         && maxLen <= 20
         && arr.size() <= maxLen
-        && isValidStr5(arr, 0)
-        && (maxLen <= 5 || isValidStr5(arr, 5))
-        && (maxLen <= 10 || isValidStr5(arr, 10))
-        && (maxLen <= 15 || isValidStr5(arr, 15));
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 1000))
+        && (arr.size() <= 1 || (arr[1] is string && arr[1].size() <= 1000))
+        && (arr.size() <= 2 || isValidStr3(arr, 2))
+        && (arr.size() <= 5 || isValidStr5(arr, 5))
+        && (arr.size() <= 10 || isValidStr5(arr, 10))
+        && (arr.size() <= 15 || isValidStr5(arr, 15));
     }
 
     function isValidSuggestionMap(m) {
       return m is map
+        && m.size() == 8
         && m.keys().hasAll(['id', 'title', 'category', 'severity', 'timestamp', 'evidence', 'actionableFix', 'epistemicType'])
-        && m.keys().hasOnly(['id', 'title', 'category', 'severity', 'timestamp', 'evidence', 'actionableFix', 'epistemicType'])
         && m.id is string && m.id.size() >= 1 && m.id.size() <= 128
         && m.title is string && m.title.size() >= 1 && m.title.size() <= 200
         && m.category is string && m.category.size() >= 1 && m.category.size() <= 32
@@ -68,23 +72,19 @@ service cloud.firestore {
         && m.epistemicType in ['DIRECTLY_MEASURED', 'AI_QUALITATIVE_JUDGMENT', 'ESTIMATE', 'UNAVAILABLE'];
     }
 
-    function isValidSuggestionElem(arr, idx) {
-      return arr.size() <= idx || isValidSuggestionMap(arr[idx]);
+    function isValidSuggestion5(arr, o) {
+      return isValidSuggestionMap(arr[o])
+        && (arr.size() <= o + 1 || isValidSuggestionMap(arr[o + 1]))
+        && (arr.size() <= o + 2 || isValidSuggestionMap(arr[o + 2]))
+        && (arr.size() <= o + 3 || isValidSuggestionMap(arr[o + 3]))
+        && (arr.size() <= o + 4 || isValidSuggestionMap(arr[o + 4]));
     }
 
     function isValidSuggestionList(arr) {
       return arr is list
         && arr.size() <= 10
-        && isValidSuggestionElem(arr, 0)
-        && isValidSuggestionElem(arr, 1)
-        && isValidSuggestionElem(arr, 2)
-        && isValidSuggestionElem(arr, 3)
-        && isValidSuggestionElem(arr, 4)
-        && isValidSuggestionElem(arr, 5)
-        && isValidSuggestionElem(arr, 6)
-        && isValidSuggestionElem(arr, 7)
-        && isValidSuggestionElem(arr, 8)
-        && isValidSuggestionElem(arr, 9);
+        && (arr.size() == 0 || isValidSuggestion5(arr, 0))
+        && (arr.size() <= 5 || isValidSuggestion5(arr, 5));
     }
 
     function isValidEvidenceMap(m) {
@@ -97,23 +97,19 @@ service cloud.firestore {
         && (!('severity' in m) || m.severity in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']);
     }
 
-    function isValidEvidenceElem(arr, idx) {
-      return arr.size() <= idx || isValidEvidenceMap(arr[idx]);
+    function isValidEvidence5(arr, o) {
+      return isValidEvidenceMap(arr[o])
+        && (arr.size() <= o + 1 || isValidEvidenceMap(arr[o + 1]))
+        && (arr.size() <= o + 2 || isValidEvidenceMap(arr[o + 2]))
+        && (arr.size() <= o + 3 || isValidEvidenceMap(arr[o + 3]))
+        && (arr.size() <= o + 4 || isValidEvidenceMap(arr[o + 4]));
     }
 
     function isValidEvidenceList(arr) {
       return arr is list
         && arr.size() <= 10
-        && isValidEvidenceElem(arr, 0)
-        && isValidEvidenceElem(arr, 1)
-        && isValidEvidenceElem(arr, 2)
-        && isValidEvidenceElem(arr, 3)
-        && isValidEvidenceElem(arr, 4)
-        && isValidEvidenceElem(arr, 5)
-        && isValidEvidenceElem(arr, 6)
-        && isValidEvidenceElem(arr, 7)
-        && isValidEvidenceElem(arr, 8)
-        && isValidEvidenceElem(arr, 9);
+        && (arr.size() == 0 || isValidEvidence5(arr, 0))
+        && (arr.size() <= 5 || isValidEvidence5(arr, 5));
     }
 
     function isValidAnalysisSection(sec) {
