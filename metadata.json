@@ -1,0 +1,6 @@
+{
+  "name": "NOVA YOUTUBE AI",
+  "description": "Personal AI-powered YouTube Channel Intelligence and Video Improvement Platform for Shorts and long-form creators across India and the USA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,268 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated creator profile and regional preferences",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "preferredLanguage": { "type": "string", "enum": ["en", "hi", "hinglish"] },
+        "targetRegion": { "type": "string", "enum": ["IN", "US", "BOTH"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "displayName", "preferredLanguage", "targetRegion", "createdAt", "updatedAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Connected YouTube channel metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "youtubeChannelId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 150 },
+        "handle": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "subscriberCount": { "type": "integer" },
+        "videoCount": { "type": "integer" },
+        "viewCount": { "type": "integer" },
+        "country": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "youtubeChannelId", "title", "subscriberCount", "videoCount", "viewCount", "createdAt", "updatedAt"]
+    },
+    "Video": {
+      "title": "Video",
+      "description": "Uploaded draft or synced YouTube channel video",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "enum": ["youtube", "upload"] },
+        "youtubeVideoId": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "durationSeconds": { "type": "number" },
+        "format": { "type": "string", "enum": ["shorts", "long"] },
+        "language": { "type": "string", "enum": ["en", "hi", "hinglish"] },
+        "fileName": { "type": "string", "maxLength": 255 },
+        "fileSizeBytes": { "type": "integer" },
+        "mimeType": { "type": "string", "maxLength": 64 },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "uploadStatus": { "type": "string", "enum": ["UPLOADED", "PROCESSING", "ANALYZED", "FAILED", "BLOCKED"] },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "viewCount": { "type": "integer" },
+        "likeCount": { "type": "integer" },
+        "commentCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "source", "title", "durationSeconds", "format", "language", "uploadStatus", "createdAt", "updatedAt"]
+    },
+    "VideoAnalysis": {
+      "title": "VideoAnalysis",
+      "description": "Structured AI analysis output for a video",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "integer" },
+        "status": { "type": "string", "enum": ["UPLOADED", "PROCESSING", "ANALYZED", "FAILED", "BLOCKED"] },
+        "modelUsed": { "type": "string", "maxLength": 100 },
+        "processingMode": { "type": "string", "maxLength": 64 },
+        "overallScore": { "type": "number" },
+        "confidence": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "UNAVAILABLE"] },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "videoMetadata": { "type": "object" },
+        "sceneAnalysis": { "type": "object" },
+        "dialogueAnalysis": { "type": "object" },
+        "audioAnalysis": { "type": "object" },
+        "visualQuality": { "type": "object" },
+        "editingQuality": { "type": "object" },
+        "storytellingQuality": { "type": "object" },
+        "hookStrength": { "type": "object" },
+        "pacingAnalysis": { "type": "object" },
+        "subtitleAnalysis": { "type": "object" },
+        "improvementSuggestions": { "type": "array", "maxLength": 20 },
+        "evidence": { "type": "array", "maxLength": 25 },
+        "limitations": { "type": "array", "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "videoId", "version", "status", "modelUsed", "processingMode", "summary", "createdAt", "updatedAt"]
+    },
+    "ChannelAudit": {
+      "title": "ChannelAudit",
+      "description": "Channel-wide audit snapshot based on real retrieved channel data",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["COMPLETED", "BLOCKED", "FAILED"] },
+        "overallHealthScore": { "type": "number" },
+        "shortsRatio": { "type": "number" },
+        "avgDurationSeconds": { "type": "number" },
+        "findingsCount": { "type": "integer" },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "recommendations": { "type": "array", "maxLength": 15 },
+        "limitations": { "type": "array", "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "channelId", "status", "summary", "createdAt", "updatedAt"]
+    },
+    "VideoComparison": {
+      "title": "VideoComparison",
+      "description": "Comparison between new video and historical channel videos",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetVideoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "baselineVideoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "comparisonType": { "type": "string", "enum": ["unpublished_vs_published", "published_vs_best", "version_diff"] },
+        "repeatedMistakes": { "type": "array", "maxLength": 15 },
+        "improvementsMade": { "type": "array", "maxLength": 15 },
+        "unresolvedProblems": { "type": "array", "maxLength": 15 },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "limitations": { "type": "array", "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "targetVideoId", "baselineVideoId", "comparisonType", "summary", "createdAt", "updatedAt"]
+    },
+    "ImprovementHistory": {
+      "title": "ImprovementHistory",
+      "description": "Tracked creator improvement tasks across video iterations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "analysisId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "integer" },
+        "actionTitle": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["OPEN", "IN_PROGRESS", "APPLIED", "VERIFIED"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "videoId", "version", "actionTitle", "category", "status", "createdAt", "updatedAt"]
+    },
+    "ActualPerformance": {
+      "title": "ActualPerformance",
+      "description": "Real YouTube post-publish performance snapshots",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "youtubeVideoId": { "type": "string", "maxLength": 64 },
+        "snapshotDate": { "type": "string", "maxLength": 32 },
+        "views": { "type": "integer" },
+        "likes": { "type": "integer" },
+        "comments": { "type": "integer" },
+        "impressions": { "type": "integer" },
+        "ctrPercent": { "type": "number" },
+        "avgViewDurationSeconds": { "type": "number" },
+        "retentionPercent": { "type": "number" },
+        "trafficSourceSummary": { "type": "string", "maxLength": 500 },
+        "dataAvailability": { "type": "string", "enum": ["MEASURED", "PARTIAL", "UNAVAILABLE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "videoId", "youtubeVideoId", "snapshotDate", "views", "dataAvailability", "createdAt", "updatedAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Exportable video improvement report",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "analysisId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoTitle": { "type": "string", "maxLength": 200 },
+        "overallScore": { "type": "number" },
+        "strengths": { "type": "array", "maxLength": 15 },
+        "weaknesses": { "type": "array", "maxLength": 15 },
+        "timestampedIssues": { "type": "array", "maxLength": 20 },
+        "priorityImprovements": { "type": "array", "maxLength": 15 },
+        "comparisonSummary": { "type": "string", "maxLength": 2000 },
+        "dataLimitations": { "type": "array", "maxLength": 10 },
+        "recommendedNextSteps": { "type": "array", "maxLength": 15 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "videoId", "analysisId", "videoTitle", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Workspace language, target market, and privacy preferences",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "preferredLanguage": { "type": "string", "enum": ["en", "hi", "hinglish"] },
+        "targetAudience": { "type": "string", "enum": ["IN", "US", "BOTH"] },
+        "defaultFormat": { "type": "string", "enum": ["shorts", "long", "auto"] },
+        "allowExternalVideoProcessing": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "preferredLanguage", "targetAudience", "defaultFormat", "allowExternalVideoProcessing", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Creator account profile isolated by owner UID"
+    },
+    "/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Connected YouTube channel records owned by authenticated creator"
+    },
+    "/videos/{videoId}": {
+      "schema": { "$ref": "#/entities/Video" },
+      "description": "Uploaded draft videos and synced YouTube video records"
+    },
+    "/video_analyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/VideoAnalysis" },
+      "description": "Versioned AI analysis records for videos"
+    },
+    "/channel_audits/{auditId}": {
+      "schema": { "$ref": "#/entities/ChannelAudit" },
+      "description": "Channel audit snapshots"
+    },
+    "/video_comparisons/{comparisonId}": {
+      "schema": { "$ref": "#/entities/VideoComparison" },
+      "description": "Historical and version comparisons between videos"
+    },
+    "/improvement_history/{historyId}": {
+      "schema": { "$ref": "#/entities/ImprovementHistory" },
+      "description": "Tracked improvement actions and verification states"
+    },
+    "/actual_performance/{performanceId}": {
+      "schema": { "$ref": "#/entities/ActualPerformance" },
+      "description": "Real YouTube post-publish performance snapshots"
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Generated video improvement reports for PDF/JSON export"
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Creator configuration settings"
+    }
+  }
+}

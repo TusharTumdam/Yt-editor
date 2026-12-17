@@ -1,0 +1,404 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Security Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBoundedStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 1000));
+    }
+
+    function isValidBoundedMapList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+    }
+
+    function hasImmutableOwnershipAndTimestamps() {
+      return incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+    }
+
+    // 1. UserProfile Validation
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'displayName', 'preferredLanguage', 'targetRegion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'displayName', 'email', 'preferredLanguage', 'targetRegion', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && data.preferredLanguage in ['en', 'hi', 'hinglish']
+        && data.targetRegion in ['IN', 'US', 'BOTH']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 2. Channel Validation
+    function isValidChannel(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'youtubeChannelId', 'title', 'subscriberCount', 'videoCount', 'viewCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'youtubeChannelId', 'title', 'handle', 'description', 'thumbnailUrl', 'subscriberCount', 'videoCount', 'viewCount', 'country', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.youtubeChannelId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 150
+        && (!('handle' in data) || (data.handle is string && data.handle.size() <= 100))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500))
+        && data.subscriberCount is int && data.subscriberCount >= 0
+        && data.videoCount is int && data.videoCount >= 0
+        && data.viewCount is int && data.viewCount >= 0
+        && (!('country' in data) || (data.country is string && data.country.size() <= 16))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 3. Video Validation
+    function isValidVideo(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'source', 'title', 'durationSeconds', 'format', 'language', 'uploadStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'channelId', 'source', 'youtubeVideoId', 'title', 'description', 'durationSeconds', 'format', 'language', 'fileName', 'fileSizeBytes', 'mimeType', 'sha256', 'uploadStatus', 'publishedAt', 'viewCount', 'likeCount', 'commentCount', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && (!('channelId' in data) || isValidId(data.channelId))
+        && data.source in ['youtube', 'upload']
+        && (!('youtubeVideoId' in data) || (data.youtubeVideoId is string && data.youtubeVideoId.size() <= 64))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && (!('description' in data) || (data.description is string && data.description.size() <= 5000))
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 604800
+        && data.format in ['shorts', 'long']
+        && data.language in ['en', 'hi', 'hinglish']
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 255))
+        && (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0))
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 64))
+        && (!('sha256' in data) || (data.sha256 is string && data.sha256.size() <= 64))
+        && data.uploadStatus in ['UPLOADED', 'PROCESSING', 'ANALYZED', 'FAILED', 'BLOCKED']
+        && (!('publishedAt' in data) || (data.publishedAt is string && data.publishedAt.size() <= 64))
+        && (!('viewCount' in data) || (data.viewCount is int && data.viewCount >= 0))
+        && (!('likeCount' in data) || (data.likeCount is int && data.likeCount >= 0))
+        && (!('commentCount' in data) || (data.commentCount is int && data.commentCount >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. VideoAnalysis Validation
+    function isValidVideoAnalysis(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'videoId', 'version', 'status', 'modelUsed', 'processingMode', 'summary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'videoId', 'version', 'status', 'modelUsed', 'processingMode',
+          'overallScore', 'confidence', 'summary', 'videoMetadata', 'sceneAnalysis',
+          'dialogueAnalysis', 'audioAnalysis', 'visualQuality', 'editingQuality',
+          'storytellingQuality', 'hookStrength', 'pacingAnalysis', 'subtitleAnalysis',
+          'improvementSuggestions', 'evidence', 'limitations', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.videoId)
+        && data.version is int && data.version >= 1 && data.version <= 1000
+        && data.status in ['UPLOADED', 'PROCESSING', 'ANALYZED', 'FAILED', 'BLOCKED']
+        && data.modelUsed is string && data.modelUsed.size() >= 1 && data.modelUsed.size() <= 100
+        && data.processingMode is string && data.processingMode.size() >= 1 && data.processingMode.size() <= 64
+        && (!('overallScore' in data) || (data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100))
+        && (!('confidence' in data) || (data.confidence in ['LOW', 'MEDIUM', 'HIGH', 'UNAVAILABLE']))
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000
+        && (!('videoMetadata' in data) || data.videoMetadata is map)
+        && (!('sceneAnalysis' in data) || data.sceneAnalysis is map)
+        && (!('dialogueAnalysis' in data) || data.dialogueAnalysis is map)
+        && (!('audioAnalysis' in data) || data.audioAnalysis is map)
+        && (!('visualQuality' in data) || data.visualQuality is map)
+        && (!('editingQuality' in data) || data.editingQuality is map)
+        && (!('storytellingQuality' in data) || data.storytellingQuality is map)
+        && (!('hookStrength' in data) || data.hookStrength is map)
+        && (!('pacingAnalysis' in data) || data.pacingAnalysis is map)
+        && (!('subtitleAnalysis' in data) || data.subtitleAnalysis is map)
+        && (!('improvementSuggestions' in data) || isValidBoundedMapList(data.improvementSuggestions, 20))
+        && (!('evidence' in data) || isValidBoundedMapList(data.evidence, 25))
+        && (!('limitations' in data) || isValidBoundedStringList(data.limitations, 10))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 5. ChannelAudit Validation
+    function isValidChannelAudit(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'channelId', 'status', 'summary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'channelId', 'status', 'overallHealthScore', 'shortsRatio', 'avgDurationSeconds', 'findingsCount', 'summary', 'recommendations', 'limitations', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.channelId)
+        && data.status in ['COMPLETED', 'BLOCKED', 'FAILED']
+        && (!('overallHealthScore' in data) || (data.overallHealthScore is number && data.overallHealthScore >= 0 && data.overallHealthScore <= 100))
+        && (!('shortsRatio' in data) || (data.shortsRatio is number && data.shortsRatio >= 0 && data.shortsRatio <= 1))
+        && (!('avgDurationSeconds' in data) || (data.avgDurationSeconds is number && data.avgDurationSeconds >= 0))
+        && (!('findingsCount' in data) || (data.findingsCount is int && data.findingsCount >= 0))
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000
+        && (!('recommendations' in data) || isValidBoundedStringList(data.recommendations, 15))
+        && (!('limitations' in data) || isValidBoundedStringList(data.limitations, 10))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 6. VideoComparison Validation
+    function isValidVideoComparison(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'targetVideoId', 'baselineVideoId', 'comparisonType', 'summary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'targetVideoId', 'baselineVideoId', 'comparisonType', 'repeatedMistakes', 'improvementsMade', 'unresolvedProblems', 'summary', 'limitations', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.targetVideoId)
+        && isValidId(data.baselineVideoId)
+        && data.comparisonType in ['unpublished_vs_published', 'published_vs_best', 'version_diff']
+        && (!('repeatedMistakes' in data) || isValidBoundedStringList(data.repeatedMistakes, 15))
+        && (!('improvementsMade' in data) || isValidBoundedStringList(data.improvementsMade, 15))
+        && (!('unresolvedProblems' in data) || isValidBoundedStringList(data.unresolvedProblems, 15))
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000
+        && (!('limitations' in data) || isValidBoundedStringList(data.limitations, 10))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 7. ImprovementHistory Validation
+    function isValidImprovementHistory(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'videoId', 'version', 'actionTitle', 'category', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'videoId', 'analysisId', 'version', 'actionTitle', 'category', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.videoId)
+        && (!('analysisId' in data) || isValidId(data.analysisId))
+        && data.version is int && data.version >= 1 && data.version <= 1000
+        && data.actionTitle is string && data.actionTitle.size() >= 1 && data.actionTitle.size() <= 200
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 64
+        && data.status in ['OPEN', 'IN_PROGRESS', 'APPLIED', 'VERIFIED']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 8. ActualPerformance Validation
+    function isValidActualPerformance(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'videoId', 'youtubeVideoId', 'snapshotDate', 'views', 'dataAvailability', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'videoId', 'youtubeVideoId', 'snapshotDate', 'views', 'likes', 'comments', 'impressions', 'ctrPercent', 'avgViewDurationSeconds', 'retentionPercent', 'trafficSourceSummary', 'dataAvailability', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.videoId)
+        && data.youtubeVideoId is string && data.youtubeVideoId.size() >= 1 && data.youtubeVideoId.size() <= 64
+        && data.snapshotDate is string && data.snapshotDate.size() >= 1 && data.snapshotDate.size() <= 32
+        && data.views is int && data.views >= 0
+        && (!('likes' in data) || (data.likes is int && data.likes >= 0))
+        && (!('comments' in data) || (data.comments is int && data.comments >= 0))
+        && (!('impressions' in data) || (data.impressions is int && data.impressions >= 0))
+        && (!('ctrPercent' in data) || (data.ctrPercent is number && data.ctrPercent >= 0 && data.ctrPercent <= 100))
+        && (!('avgViewDurationSeconds' in data) || (data.avgViewDurationSeconds is number && data.avgViewDurationSeconds >= 0))
+        && (!('retentionPercent' in data) || (data.retentionPercent is number && data.retentionPercent >= 0 && data.retentionPercent <= 100))
+        && (!('trafficSourceSummary' in data) || (data.trafficSourceSummary is string && data.trafficSourceSummary.size() <= 500))
+        && data.dataAvailability in ['MEASURED', 'PARTIAL', 'UNAVAILABLE']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 9. Report Validation
+    function isValidReport(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'videoId', 'analysisId', 'videoTitle', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'videoId', 'analysisId', 'videoTitle', 'overallScore', 'strengths', 'weaknesses', 'timestampedIssues', 'priorityImprovements', 'comparisonSummary', 'dataLimitations', 'recommendedNextSteps', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.videoId)
+        && isValidId(data.analysisId)
+        && data.videoTitle is string && data.videoTitle.size() >= 1 && data.videoTitle.size() <= 200
+        && (!('overallScore' in data) || (data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100))
+        && (!('strengths' in data) || isValidBoundedStringList(data.strengths, 15))
+        && (!('weaknesses' in data) || isValidBoundedStringList(data.weaknesses, 15))
+        && (!('timestampedIssues' in data) || isValidBoundedStringList(data.timestampedIssues, 20))
+        && (!('priorityImprovements' in data) || isValidBoundedStringList(data.priorityImprovements, 15))
+        && (!('comparisonSummary' in data) || (data.comparisonSummary is string && data.comparisonSummary.size() <= 2000))
+        && (!('dataLimitations' in data) || isValidBoundedStringList(data.dataLimitations, 10))
+        && (!('recommendedNextSteps' in data) || isValidBoundedStringList(data.recommendedNextSteps, 15))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 10. UserSettings Validation
+    function isValidUserSettings(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'preferredLanguage', 'targetAudience', 'defaultFormat', 'allowExternalVideoProcessing', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'preferredLanguage', 'targetAudience', 'defaultFormat', 'allowExternalVideoProcessing', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && data.preferredLanguage in ['en', 'hi', 'hinglish']
+        && data.targetAudience in ['IN', 'US', 'BOTH']
+        && data.defaultFormat in ['shorts', 'long', 'auto']
+        && data.allowExternalVideoProcessing is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection Match Rules
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId) && isValidUserProfile(incoming())
+        && incoming().id == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId) && isValidUserProfile(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'preferredLanguage', 'targetRegion', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    match /channels/{channelId} {
+      allow get: if isValidId(channelId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(channelId) && isVerifiedUser() && isValidChannel(incoming())
+        && incoming().id == channelId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(channelId) && isOwner(existing().ownerId) && isValidChannel(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'handle', 'description', 'thumbnailUrl', 'subscriberCount', 'videoCount', 'viewCount', 'country', 'updatedAt']);
+      allow delete: if isValidId(channelId) && isOwner(existing().ownerId);
+    }
+
+    match /videos/{videoId} {
+      allow get: if isValidId(videoId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(videoId) && isVerifiedUser() && isValidVideo(incoming())
+        && incoming().id == videoId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(videoId) && isOwner(existing().ownerId) && isValidVideo(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['channelId', 'title', 'description', 'durationSeconds', 'format', 'language', 'fileName', 'fileSizeBytes', 'mimeType', 'sha256', 'uploadStatus', 'publishedAt', 'viewCount', 'likeCount', 'commentCount', 'updatedAt']);
+      allow delete: if isValidId(videoId) && isOwner(existing().ownerId);
+    }
+
+    match /video_analyses/{analysisId} {
+      allow get: if isValidId(analysisId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(analysisId) && isVerifiedUser() && isValidVideoAnalysis(incoming())
+        && incoming().id == analysisId
+        && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
+        && get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(analysisId) && isOwner(existing().ownerId) && isValidVideoAnalysis(incoming())
+        && existing().status != 'ANALYZED'
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'modelUsed', 'processingMode', 'overallScore', 'confidence', 'summary', 'videoMetadata', 'sceneAnalysis', 'dialogueAnalysis', 'audioAnalysis', 'visualQuality', 'editingQuality', 'storytellingQuality', 'hookStrength', 'pacingAnalysis', 'subtitleAnalysis', 'improvementSuggestions', 'evidence', 'limitations', 'updatedAt']);
+      allow delete: if isValidId(analysisId) && isOwner(existing().ownerId);
+    }
+
+    match /channel_audits/{auditId} {
+      allow get: if isValidId(auditId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(auditId) && isVerifiedUser() && isValidChannelAudit(incoming())
+        && incoming().id == auditId
+        && exists(/databases/$(database)/documents/channels/$(incoming().channelId))
+        && get(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(auditId) && isOwner(existing().ownerId) && isValidChannelAudit(incoming())
+        && existing().status != 'COMPLETED'
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'overallHealthScore', 'shortsRatio', 'avgDurationSeconds', 'findingsCount', 'summary', 'recommendations', 'limitations', 'updatedAt']);
+      allow delete: if isValidId(auditId) && isOwner(existing().ownerId);
+    }
+
+    match /video_comparisons/{comparisonId} {
+      allow get: if isValidId(comparisonId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(comparisonId) && isVerifiedUser() && isValidVideoComparison(incoming())
+        && incoming().id == comparisonId
+        && exists(/databases/$(database)/documents/videos/$(incoming().targetVideoId))
+        && get(/databases/$(database)/documents/videos/$(incoming().targetVideoId)).data.ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(comparisonId) && isOwner(existing().ownerId) && isValidVideoComparison(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['repeatedMistakes', 'improvementsMade', 'unresolvedProblems', 'summary', 'limitations', 'updatedAt']);
+      allow delete: if isValidId(comparisonId) && isOwner(existing().ownerId);
+    }
+
+    match /improvement_history/{historyId} {
+      allow get: if isValidId(historyId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(historyId) && isVerifiedUser() && isValidImprovementHistory(incoming())
+        && incoming().id == historyId
+        && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
+        && get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(historyId) && isOwner(existing().ownerId) && isValidImprovementHistory(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']);
+      allow delete: if isValidId(historyId) && isOwner(existing().ownerId);
+    }
+
+    match /actual_performance/{performanceId} {
+      allow get: if isValidId(performanceId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(performanceId) && isVerifiedUser() && isValidActualPerformance(incoming())
+        && incoming().id == performanceId
+        && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
+        && get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(performanceId) && isOwner(existing().ownerId) && isValidActualPerformance(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['views', 'likes', 'comments', 'impressions', 'ctrPercent', 'avgViewDurationSeconds', 'retentionPercent', 'trafficSourceSummary', 'dataAvailability', 'updatedAt']);
+      allow delete: if isValidId(performanceId) && isOwner(existing().ownerId);
+    }
+
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(reportId) && isVerifiedUser() && isValidReport(incoming())
+        && incoming().id == reportId
+        && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
+        && get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(reportId) && isOwner(existing().ownerId) && isValidReport(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['comparisonSummary', 'recommendedNextSteps', 'updatedAt']);
+      allow delete: if isValidId(reportId) && isOwner(existing().ownerId);
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(settingId) && isOwner(settingId) && isValidUserSettings(incoming())
+        && incoming().id == settingId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && isOwner(existing().ownerId) && isValidUserSettings(incoming())
+        && hasImmutableOwnershipAndTimestamps()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['preferredLanguage', 'targetAudience', 'defaultFormat', 'allowExternalVideoProcessing', 'updatedAt']);
+      allow delete: if isValidId(settingId) && isOwner(existing().ownerId);
+    }
+  }
+}
